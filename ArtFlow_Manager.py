@@ -1,9 +1,55 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ArtFlow Manager v1.0
+ArtFlow Manager
+===============
+
 Массовая обработка папок и файлов по списку артикулов.
-© 2026 NikiFils
+
+Возможности
+-----------
+• Сканирование папок по маскам и фильтрам
+• Сравнение шаблонов (есть _pr, нет _01)
+• Копирование, перемещение, удаление в корзину
+• Переименование с заменой подстрок (все вхождения)
+• Работа с папками и файлами внутри — отдельно или вместе
+• Фильтр по списку артикулов (txt / csv / xlsx / docx)
+• Многопоточная обработка файлов
+• Откат последней операции по журналу
+• Обновление даты файлов без переименования
+
+Требования
+----------
+Python 3.8+ и tkinter (входит в стандартную сборку Python для Windows).
+
+Обязательные библиотеки (все три обязательны — без них программа
+не запускается):
+    pip install send2trash openpyxl python-docx
+    • send2trash  — удаление в Корзину (действия «Удалить»);
+    • openpyxl    — чтение списков артикулов из .xlsx;
+    • python-docx — чтение списков артикулов из .docx.
+
+Список зависимостей — REQUIRED_PACKAGES (ниже). Его читает ArtFlow_launcher.pyw
+и ставит недостающее сам. При запуске программа сверяет список с системой и,
+если чего-то нет, показывает КРАСНОЕ окно со списком пакетов и кнопкой «ОК»,
+после которой завершается с кодом 1 (вместо голого ImportError).
+
+Запуск
+------
+    python ArtFlow_Manager.py
+
+Репозиторий
+-----------
+https://github.com/NikiFils/ArtFlow_Manager
+
+Лицензия
+--------
+MIT License. См. файл LICENSE.
 """
+
+__version__ = "1.0.0"
+__author__ = "NikiFils"
+__license__ = "MIT"
 
 import os
 import sys
@@ -13,22 +59,37 @@ import threading
 import queue
 import datetime
 import fnmatch
+import re
 import csv
+import importlib.util
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# ============================================================
+#  БИБЛИОТЕКИ (graceful degradation)
+#  В REQUIRED_PACKAGES все три помечены обязательными: если хоть
+#  одной нет, ensure_dependencies() покажет красное окно и программа
+#  завершится (код 1). Флаги HAS_* ниже — страховка (импорт модуля
+#  без проверки) и описание того, что именно отключится:
+#    • без send2trash  — действия «Удалить» ЗАБЛОКИРОВАНЫ;
+#    • без openpyxl / python-docx — нет чтения списков .xlsx / .docx.
+# ============================================================
+HAS_SEND2TRASH = False
+HAS_OPENPYXL = False
+HAS_DOCX = False
+
 try:
     from send2trash import send2trash
-    HAS_TRASH = True
+    HAS_SEND2TRASH = True
 except ImportError:
-    HAS_TRASH = False
+    HAS_SEND2TRASH = False
 
 try:
     from openpyxl import load_workbook
-    HAS_XLSX = True
+    HAS_OPENPYXL = True
 except ImportError:
-    HAS_XLSX = False
+    HAS_OPENPYXL = False
 
 try:
     from docx import Document
@@ -36,12 +97,324 @@ try:
 except ImportError:
     HAS_DOCX = False
 
+# Старые имена флагов — оставлены для совместимости
+HAS_TRASH = HAS_SEND2TRASH
+HAS_XLSX = HAS_OPENPYXL
+
+# Текст предупреждения о невозможности безопасного удаления
+DELETE_UNAVAILABLE_MSG = (
+    "Безопасное удаление в Корзину недоступно (нет send2trash).\n"
+    "Установите библиотеку или отключите удаление.\n\n"
+    "Установка:  pip install send2trash"
+)
+
+XLSX_UNAVAILABLE_MSG = (
+    "Для чтения .xlsx требуется библиотека openpyxl.\n\n"
+    "Установка:  pip install openpyxl"
+)
+
+DOCX_UNAVAILABLE_MSG = (
+    "Для чтения .docx требуется библиотека python-docx.\n\n"
+    "Установка:  pip install python-docx"
+)
+
+# (имя библиотеки, доступна ли) — для диагностики при старте
+OPTIONAL_LIBS = (
+    ("send2trash", HAS_SEND2TRASH),
+    ("openpyxl", HAS_OPENPYXL),
+    ("python-docx", HAS_DOCX),
+)
+
+
+def libraries_report():
+    """Список строк вида «send2trash: OK» / «openpyxl: НЕТ»."""
+    return [f"{name}: {'OK' if ok else 'НЕТ'}" for name, ok in OPTIONAL_LIBS]
+
+
+def libraries_status_text():
+    """Одна строка со статусом всех библиотек."""
+    return " · ".join(libraries_report())
+
+
+def log_libraries_report():
+    """Печатает состояние библиотек в консоль.
+
+    В собранном .exe (console=False) stdout отсутствует —
+    print тогда просто ничего не делает, программа не падает.
+    """
+    lines = []
+    lines.append("=" * 55)
+    lines.append("ArtFlow Manager v" + __version__)
+    lines.append("Библиотеки (все обязательны):")
+    for name, ok in OPTIONAL_LIBS:
+        lines.append(f"  {name}: {'OK' if ok else 'НЕТ'}")
+    if not HAS_SEND2TRASH:
+        lines.append("  ! send2trash не найден: действия «Удалить» заблокированы.")
+    if not HAS_OPENPYXL:
+        lines.append("  ! openpyxl не найден: чтение .xlsx недоступно.")
+    if not HAS_DOCX:
+        lines.append("  ! python-docx не найден: чтение .docx недоступно.")
+    lines.append("=" * 55)
+    try:
+        print("\n".join(lines))
+    except Exception:
+        pass
+
+
+# ============================================================
+#  СПИСОК ЗАВИСИМОСТЕЙ (его читает ArtFlow_launcher.pyw)
+#  Формат: (имя для import, имя пакета для pip, описание, обязательность)
+#
+#  Лончер разбирает этот список через ast.literal_eval, поэтому новую
+#  библиотеку достаточно добавить сюда — лончер подхватит её сам.
+#  Обязательность = True: без библиотеки программа НЕ запускается —
+#  красное окно «не хватает библиотек» и выход с кодом 1 после «ОК».
+# ============================================================
+REQUIRED_PACKAGES = [
+    ("send2trash", "send2trash", "Удаление в Корзину", True),
+    ("openpyxl", "openpyxl", "Excel (.xlsx)", True),
+    ("docx", "python-docx", "Word (.docx)", True),
+]
+
+# Имена лончера — показываются в окне, если библиотек не хватает.
+LAUNCHER_NAME = "ArtFlow_launcher.pyw"
+LAUNCHER_EXE_NAME = "ArtFlow_launcher.exe"
+# Файл «эти пакеты поставить не удалось»: его пишет лончер, программа читает.
+SKIP_INSTALL_NAME = ".artflow_skip_install.json"
+
+
+def skip_install_file():
+    """Полный путь к .artflow_skip_install.json (рядом с программой)."""
+    return os.path.join(APPLICATION_PATH, SKIP_INSTALL_NAME)
+
+
+def is_module_installed(import_name):
+    """True, если модуль доступен текущему интерпретатору (без его импорта)."""
+    try:
+        return importlib.util.find_spec(import_name) is not None
+    except Exception:
+        return False
+
+
+def install_skipped():
+    """Пакеты, которые лончер уже пытался поставить и не смог.
+
+    Файл .artflow_skip_install.json пишет ArtFlow_launcher.pyw, программа
+    только читает его — чтобы не показывать окно про один и тот же пакет
+    при каждом запуске.
+    """
+    try:
+        with open(skip_install_file(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(str(x) for x in data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def missing_packages():
+    """Чего не хватает: [{'import_name','pip_name','description','critical'}]."""
+    skipped = install_skipped()
+    out = []
+    for import_name, pip_name, description, critical in REQUIRED_PACKAGES:
+        if pip_name in skipped:
+            continue
+        if is_module_installed(import_name):
+            continue
+        out.append({"import_name": import_name, "pip_name": pip_name,
+                    "description": description, "critical": bool(critical)})
+    return out
+
+
+def missing_packages_text(miss):
+    """Текстовый вид списка — для консоли и фолбэк-окна Windows."""
+    critical = [p for p in miss if p["critical"]]
+    optional = [p for p in miss if not p["critical"]]
+    lines = []
+    if critical:
+        lines.append("Не хватает библиотек: "
+                     + ", ".join(p["pip_name"] for p in critical))
+    if optional:
+        lines.append("Не установлены: "
+                     + ", ".join(f'{p["pip_name"]} ({p["description"]})'
+                                 for p in optional))
+    lines.append("")
+    lines.append(f"Запустите {LAUNCHER_NAME} — он установит недостающее,")
+    lines.append("или поставьте вручную:  pip install "
+                 + " ".join(p["pip_name"] for p in miss))
+    return "\n".join(lines)
+
+
+# ============================================================
+#  КАСТОМНОЕ ОКНО «НЕ ХВАТАЕТ БИБЛИОТЕК»
+#  Показывается ДО создания главного окна: вместо голого ImportError
+#  (в .exe консоли нет вовсе) пользователь видит список пакетов и «ОК».
+#  Рисуется на tk, а не через messagebox — чтобы список и подсказка
+#  выглядели одинаково и в исходниках, и в собранном .exe.
+# ============================================================
+def build_missing_window(miss):
+    """Собрать кастомное окно со списком недостающих пакетов (без mainloop).
+
+    Возвращает словарь {"root", "ok_button", "title", "pip_names"}.
+    Сборка отделена от показа: автотест проверяет состав окна,
+    не запуская mainloop.
+    """
+    critical = [p for p in miss if p["critical"]]
+    header_color = "#b91c1c" if critical else "#b45309"
+    title = (f"{APP_NAME} — не хватает библиотек" if critical
+             else f"{APP_NAME} — неполный набор библиотек")
+
+    root = tk.Tk()
+    root.title(title)
+    root.resizable(False, False)
+    root.configure(bg="#ffffff")
+    try:
+        root.attributes("-topmost", True)
+        root.after(250, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+
+    header = tk.Frame(root, bg=header_color)
+    header.pack(fill="x")
+    tk.Label(header, text="⚠", bg=header_color, fg="#ffffff",
+             font=("Segoe UI", 20, "bold")).pack(side="left",
+                                                 padx=(18, 10), pady=14)
+    head_text = tk.Frame(header, bg=header_color)
+    head_text.pack(side="left", fill="x", expand=True, pady=(12, 12))
+    tk.Label(head_text,
+             text=("Не хватает обязательных библиотек" if critical
+                   else "Неполный набор библиотек"),
+             bg=header_color, fg="#ffffff",
+             font=("Segoe UI", 13, "bold"), anchor="w").pack(anchor="w")
+    tk.Label(head_text,
+             text=(f"Без них {APP_NAME} не запустится." if critical
+                   else f"{APP_NAME} запустится, но часть функций "
+                        f"будет недоступна."),
+             bg=header_color, fg="#f3f4f6",
+             font=("Segoe UI", 9), anchor="w").pack(anchor="w")
+
+    body = tk.Frame(root, bg="#ffffff")
+    body.pack(fill="both", expand=True, padx=18, pady=(14, 0))
+    tk.Label(body, text="Нет в системе:", bg="#ffffff", fg="#111827",
+             font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x")
+
+    for item in miss:
+        row = tk.Frame(body, bg="#f9fafb", highlightthickness=1,
+                       highlightbackground="#e5e7eb")
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text="•", bg="#f9fafb", fg=header_color,
+                 font=("Segoe UI", 11, "bold")).pack(side="left", padx=(10, 4))
+        tk.Label(row, text=item["pip_name"], bg="#f9fafb", fg="#111827",
+                 font=("Segoe UI", 10, "bold")).pack(side="left", pady=8)
+        tk.Label(row, text=item["description"], bg="#f9fafb", fg="#4b5563",
+                 font=("Segoe UI", 9)).pack(side="left", padx=(8, 0), pady=8)
+        tk.Label(row, text=("обязательный" if item["critical"]
+                            else "необязательный"),
+                 bg="#f9fafb",
+                 fg=("#b91c1c" if item["critical"] else "#6b7280"),
+                 font=("Segoe UI", 9, "bold")).pack(side="right",
+                                                    padx=(8, 12), pady=8)
+
+    tk.Frame(body, bg="#e5e7eb", height=1).pack(fill="x", pady=(14, 10))
+    tk.Label(body, text="Установить одной командой:", bg="#ffffff",
+             fg="#111827", font=("Segoe UI", 10, "bold"),
+             anchor="w").pack(fill="x")
+    tk.Label(body, text="pip install " + " ".join(p["pip_name"] for p in miss),
+             bg="#111827", fg="#f9fafb", font=("Consolas", 9),
+             anchor="w", padx=10, pady=6).pack(fill="x", pady=(4, 0))
+    tk.Label(body,
+             text=(f"или запустите {LAUNCHER_NAME} — он поставит всё сам "
+                   f"(рядом с ней ищите {LAUNCHER_EXE_NAME})."),
+             bg="#ffffff", fg="#4b5563", font=("Segoe UI", 9), anchor="w",
+             justify="left", wraplength=520).pack(fill="x", pady=(6, 0))
+
+    footer = tk.Frame(root, bg="#ffffff")
+    footer.pack(fill="x", padx=18, pady=14)
+    ok_button = tk.Button(footer, text="ОК", width=12,
+                          font=("Segoe UI", 10, "bold"),
+                          bg=header_color, fg="#ffffff",
+                          activebackground=header_color,
+                          activeforeground="#ffffff",
+                          relief="flat", bd=0, cursor="hand2",
+                          command=root.destroy)
+    ok_button.pack(side="right")
+
+    root.bind("<Return>", lambda e: root.destroy())
+    root.bind("<Escape>", lambda e: root.destroy())
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+
+    root.update_idletasks()
+    w = root.winfo_reqwidth()
+    h = root.winfo_reqheight()
+    x = max((root.winfo_screenwidth() - w) // 2, 0)
+    y = max((root.winfo_screenheight() - h) // 3, 0)
+    root.geometry(f"+{x}+{y}")
+    try:
+        root.grab_set()
+        root.focus_force()
+        ok_button.focus_set()
+    except Exception:
+        pass
+    return {"root": root, "ok_button": ok_button, "title": title,
+            "pip_names": [p["pip_name"] for p in miss]}
+
+
+def show_missing_packages_window(miss):
+    """Показать кастомное окно и дождаться «ОК».
+
+    True — окно показано (пользователь его закрыл), False — tkinter
+    не поднялся, нужен фолбэк на окно Windows API.
+    """
+    try:
+        ui = build_missing_window(miss)
+    except Exception:
+        return False
+    try:
+        ui["root"].mainloop()
+    except Exception:
+        pass
+    return True
+
+
+def fallback_msgbox(text, title=None, error=False):
+    """Окно сообщения средствами Windows API (если tkinter недоступен)."""
+    try:
+        import ctypes
+        flags = (0x10 if error else 0x40) | 0x00010000
+        ctypes.windll.user32.MessageBoxW(None, text, title or APP_NAME, flags)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_dependencies():
+    """Проверка библиотек при запуске программы.
+
+    Чего-то не хватает — показываем кастомное КРАСНОЕ окно со списком и «ОК».
+    Все библиотеки из REQUIRED_PACKAGES обязательны, поэтому после «ОК»
+    программа завершается с кодом 1 (главное окно не открывается).
+    """
+    miss = missing_packages()
+    if not miss:
+        return
+    critical = [p for p in miss if p["critical"]]
+    text = missing_packages_text(miss)
+    title = (f"{APP_NAME} — не хватает библиотек" if critical
+             else f"{APP_NAME} — неполный набор библиотек")
+    try:
+        print(text)
+    except Exception:
+        pass
+    if not show_missing_packages_window(miss):
+        fallback_msgbox(text, title, error=bool(critical))
+    if critical:
+        sys.exit(1)
+
 
 # ============================================================
 #  КОНСТАНТЫ ПРОГРАММЫ
 # ============================================================
 APP_NAME = "ArtFlow Manager"
-APP_VERSION = "1.0"
+APP_VERSION = __version__
 APP_COPYRIGHT = "© 2026 NikiFils"
 APP_DESCRIPTION = ("Массовая обработка папок и файлов\n"
                    "по списку артикулов.")
@@ -84,6 +457,7 @@ DEFAULT_SCAN = {
     'compare_mode': 'missing_pair', 'find_mode': 'not_exists',
     'ext_choice': EXT_ALL, 'custom_ext': '.jpg, .png', 'exts': None,
     'use_list': False, 'list_articles': [], 'list_match': 'exact',
+    'mask_normalize': True,
 }
 
 DEFAULT_GENERAL = {
@@ -93,6 +467,10 @@ DEFAULT_GENERAL = {
 }
 
 LIST_CONTAINS_WARN_LIMIT = 500
+
+# Границы разумного диапазона дат
+DATE_MIN_YEAR = 1900
+DATE_FUTURE_GRACE_DAYS = 365  # запас «в будущее» на год
 
 
 # ============================================================
@@ -124,13 +502,166 @@ def extract_article(name, suffix):
     return name
 
 
+# ---------- Числовой режим масок (*_01 / *_1 / *_001 / *_02_2) ----------
+# Строковое сравнение считает '_1' и '_01' разными суффиксами, а '_02_2'
+# под маску '*_02' вообще не подходит. Для масок строго вида '*_NN'
+# (NN — 1-3 цифры) включается числовое сравнение: номер приводится к int,
+# хвост-вариант после номера отбрасывается, якорем служит имя папки.
+# На прочие маски (*_pr, *.psd, abc*, *test*) это НЕ влияет.
+NUMBER_MASK_RE = re.compile(r'\*_(\d{1,3})')
+NUMBER_TAIL_RE = re.compile(r'_(\d+)((?:_\d+)*)')
+
+
+def parse_number_mask(mask):
+    """'*_01' -> 1, '*_1' -> 1. None — маска не числовая (работаем как раньше)."""
+    if not mask: return None
+    m = NUMBER_MASK_RE.fullmatch(mask.strip())
+    return int(m.group(1)) if m else None
+
+
+def split_numbered(stem, article):
+    """Имя файла без расширения + имя папки (артикул) -> (номер, вариант) | None.
+       '19159_1',    '19159' -> (1, '')        (_1   = номер 01)
+       '32477_02_2', '32477' -> (2, '_2')      (_02_2 = номер 02, вариант _2)
+       '19159_pr',   '19159' -> None           (не число)
+       '280',        '271'   -> None           (чужой артикул)
+    """
+    if article and not stem.lower().startswith(article.lower()):
+        return None
+    tail = stem[len(article):] if article else stem
+    m = NUMBER_TAIL_RE.fullmatch(tail)
+    if not m: return None
+    return int(m.group(1)), m.group(2)
+
+
+def normalize_filename(filename, folder_name, want_number=None):
+    """Имя файла -> правильный формат номера: '_1' -> '_01', '_001' -> '_01',
+       '_02_2' -> '_02_2' (номер тот же, вариант _2 сохраняется).
+
+       filename    — '19159_1.jpg'
+       folder_name — '19159' (якорь-артикул = имя папки)
+       want_number — нормализовать только этот номер (1, 2, ...);
+                     None — нормализовать любой номер.
+
+       Возвращает новое имя файла или None, если файл трогать нельзя:
+         * имя не разбирается как '<папка>_<номер>[_<вариант>]'
+           ('19159_pr.jpg', '280.jpg' в папке '271');
+         * задан want_number, а номер файла другой.
+       Если номер уже правильный, возвращается ТО ЖЕ имя
+       ('32477_02_2.jpg' -> '32477_02_2.jpg'): решение «переименовывать или нет»
+       принимает вызывающий код, сравнивая новое имя со старым.
+    """
+    stem, ext = os.path.splitext(filename)
+    parts = split_numbered(stem, folder_name)
+    if not parts:
+        return None
+    num, variant = parts
+    if want_number is not None:
+        try:
+            want = int(want_number)
+        except (TypeError, ValueError):
+            want = None
+        if want is not None and num != want:
+            return None
+    return f"{folder_name}_{str(num).zfill(2)}{variant}{ext}"
+
+
+def matches_number_mask(stem, article, want):
+    """True, если файл `stem` в папке `article` имеет номер `want` (как число)."""
+    if want is None: return False
+    parts = split_numbered(stem, article)
+    return bool(parts) and parts[0] == want
+
+
+# Все поддерживаемые форматы даты.
+# Месяц ВСЕГДА в середине — это важно для однозначности.
+# Время НЕ поддерживается — только дата.
+DATE_FORMATS = [
+    # Год-Месяц-День (ISO)
+    "%Y-%m-%d",
+    "%Y.%m.%d",
+    "%Y/%m/%d",
+    # День-Месяц-Год (европейский/русский)
+    "%d.%m.%Y",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+]
+
+
 def parse_date(s):
+    """Парсит строку даты в нескольких форматах.
+    Возвращает (timestamp, status):
+      status = 'empty'   — пустая строка
+               'ok'      — успешно
+               'too_old' — год < 1900
+               'future'  — дата позже «сегодня + 1 год»
+               'invalid' — не удалось распознать
+    """
     s = s.strip()
-    if not s: return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try: return datetime.datetime.strptime(s, fmt).timestamp()
-        except ValueError: continue
-    return None
+    if not s:
+        return (None, 'empty')
+
+    parsed = None
+    for fmt in DATE_FORMATS:
+        try:
+            parsed = datetime.datetime.strptime(s, fmt)
+            break
+        except ValueError:
+            continue
+
+    if parsed is None:
+        return (None, 'invalid')
+
+    # Проверка диапазона
+    year = parsed.year
+    if year < DATE_MIN_YEAR:
+        return (parsed.timestamp(), 'too_old')
+
+    now = datetime.datetime.now()
+    limit = now + datetime.timedelta(days=DATE_FUTURE_GRACE_DAYS)
+    if parsed > limit:
+        return (parsed.timestamp(), 'future')
+
+    return (parsed.timestamp(), 'ok')
+
+
+def validate_dates_ui(parent, date_fields):
+    """Проверяет список (label, tk.Entry) на корректность дат.
+    Возвращает словарь {'label_key': timestamp} или None при ошибке.
+    При ошибке показывает диалог и возвращает None.
+    """
+    result = {}
+    for key, entry in date_fields:
+        raw = entry.get().strip()
+        if not raw:
+            continue
+        ts, status = parse_date(raw)
+        if status == 'empty':
+            continue
+        if status == 'invalid':
+            messagebox.showerror("Ошибка даты",
+                f"Не удалось понять дату: «{raw}»\n\n"
+                f"Поддерживаются форматы:\n"
+                f"  01.01.2025, 01-01-2025, 01/01/2025\n"
+                f"  2025.01.01, 2025-01-01, 2025/01/01\n\n"
+                f"Месяц всегда в середине.\n"
+                f"Исправьте поле или очистите его, чтобы отключить фильтр.",
+                parent=parent)
+            return None
+        if status == 'too_old':
+            if not messagebox.askyesno("Очень ранняя дата",
+                f"Дата «{raw}» слишком ранняя (до 1900 года).\n\n"
+                f"Продолжить с этой датой?",
+                parent=parent):
+                return None
+        if status == 'future':
+            if not messagebox.askyesno("Дата из будущего",
+                f"Дата «{raw}» позже, чем «сегодня + 1 год».\n\n"
+                f"Продолжить с этой датой?",
+                parent=parent):
+                return None
+        result[key] = ts
+    return result
 
 
 # ============================================================
@@ -243,7 +774,7 @@ def load_list_from_csv(path, column=0):
 
 
 def load_list_from_xlsx(path, column=0):
-    if not HAS_XLSX:
+    if not HAS_OPENPYXL:
         raise ImportError('openpyxl не установлен. Установите: pip install openpyxl')
     wb = load_workbook(path, read_only=True, data_only=True)
     ws = wb.active
@@ -324,6 +855,16 @@ ArtFlow Manager — краткое руководство
     abc*         — начинается с abc
     *test*       — содержит test
 
+  ЧИСЛОВОЙ РЕЖИМ для масок вида *_NN (NN — 1-3 цифры):
+    *_01 находит _01, _1 и _001 — номер сравнивается как число,
+    а не как текст. Хвост-вариант после номера не учитывается:
+    файл _02_2 считается файлом _02, _05_1 — файлом _05.
+    Имя папки служит якорем: 280.jpg в папке 271 к номеру 01
+    не относится и не найдётся.
+    Включается и выключается в настройках скана галочкой
+    «Считать 1 = 01, _02_2 = _02» (по умолчанию ВКЛ).
+    Прочие маски (*_pr, *.psd, abc*, *test*) работают как раньше.
+
 Расширения
   Все файлы          — без фильтра.
   Только изображения — jpg, png, webp, bmp, gif, tiff.
@@ -336,7 +877,6 @@ ArtFlow Manager — краткое руководство
   но нет файлов другого. Примеры:
     Есть *_pr, НЕТ *_01
     Есть *_01, НЕТ *_pr
-  Удобно для поиска артикулов, где нет второй версии файла.
 
 Без сравнения — что показывать
   Где они ЕСТЬ    — показывать папки, где найден шаблон.
@@ -400,8 +940,48 @@ ArtFlow Manager — краткое руководство
 
   Изменить имя — как для папок.
 
+  НОРМАЛИЗОВАТЬ НОМЕР (галочка под «Изменить имя»):
+    Приводит номер в имени файла к двузначному виду:
+      _1   → _01        _001 → _01        _5_1 → _05_1
+    Вариант после номера сохраняется: _02_2 → _02_2
+    (номер уже правильный — имя не меняется).
+    Имя должно разбираться как <имя папки>_<номер>[_<вариант>];
+    прочие файлы (19159_pr.jpg, 280.jpg в папке 271) не трогаются.
+    Поле «только №» — нормализовать один номер (пусто — все).
+    Кнопка «👁 Предпросмотр» пишет в журнал «было → станет»,
+    ничего не меняя на диске.
+    Если новое имя уже занято — файл пропускается (без перезаписи),
+    даже если галочка «Пропускать существующие» снята.
+    Работает ВМЕСТО «Заменить … на …»: при включённой нормализации
+    те поля блокируются. Откат работает как обычно (через журнал).
+
   ВАЖНО: если папка выбрана на удаление, файлы внутри не
   обрабатываются — они удалятся вместе с папкой.
+
+───────────────────────────────────────────────────────────
+ФИЛЬТР ФАЙЛОВ (для режима «Файлы по фильтру»)
+───────────────────────────────────────────────────────────
+  Расширения    — список через запятую (.jpg, .png).
+  Маска         — шаблон имени (*_01, IMG_*).
+  Размер КБ     — минимальный и максимальный (в килобайтах).
+  Дата создания — от и до.
+  Дата изменения — от и до.
+
+  ФОРМАТЫ ДАТ (только дата, без времени):
+    01.01.2025, 01-01-2025, 01/01/2025
+    2025.01.01, 2025-01-01, 2025/01/01
+
+  Месяц ВСЕГДА в середине. Разделитель — точка, дефис
+  или слэш (единый для всей даты).
+
+  Можно смешивать форматы в разных полях: например,
+  «от» = 01.01.2025, «до» = 2025-12-31 — оба распознаются.
+
+  Проверки:
+    • Если дату не удалось понять — программа сообщит
+      об ошибке и не запустит операцию.
+    • Если год раньше 1900 — предупреждение.
+    • Если дата позже «сегодня + 1 год» — предупреждение.
 
 ───────────────────────────────────────────────────────────
 КУДА (общее для папок и файлов)
@@ -411,15 +991,17 @@ ArtFlow Manager — краткое руководство
                    переименования).
 
   Если «В ту же папку» + Копировать/Переместить без
-  изменения имени — действие запрещено (копия себя же).
+  изменения имени — действие запрещено (копия себя же),
+  КРОМЕ случая, когда включено «Обновлять дату файлов».
 
 ───────────────────────────────────────────────────────────
 ОПЦИИ
 ───────────────────────────────────────────────────────────
   Пропускать существующие — не перезаписывать файлы и
     папки, которые уже есть в целевой папке.
-  Обновлять дату файлов — после копирования/перемещения
-    проставить файлам текущую дату.
+  Обновлять дату файлов — после операции проставить файлам
+    текущую дату. Если имя не меняется и выбрано «В ту же
+    папку» — просто обновит дату файлов на месте.
   Сохранять структуру подпапок — при копировании файлов
     в другую папку сохранять вложенность.
 
@@ -432,14 +1014,12 @@ ArtFlow Manager — краткое руководство
   ↶ Отменить последнюю операцию — откатить последнюю
     операцию (по журналу last_operation.json).
 
-  Журнал — сведения о последней операции.
-
 ═══════════════════════════════════════════════════════════
 
-ВКЛАДКИ ВНИЗУ
-─────────────
-  Сканирование — отчёт — лог сканирования.
-  Редактор — отчёт     — лог операций редактора.
+ПАНЕЛЬ ЛОГОВ СПРАВА
+───────────────────
+  Две вкладки: «Сканирование — отчёт» и «Редактор — отчёт».
+  Разделитель между редактором и логами можно тянуть мышью.
 
   Кнопки «Очистить» и «💾 Сохранить отчёт» — управление
   каждым логом отдельно.
@@ -457,14 +1037,13 @@ ArtFlow Manager — краткое руководство
   7. При необходимости — ↶ Отменить.
 
 При обработке СНАЧАЛА применяются действия к файлам внутри,
-ЗАТЕМ — к самим папкам. Это сделано для сохранения путей.
+ЗАТЕМ — к самим папкам.
 
 ═══════════════════════════════════════════════════════════
 
 ОТКАТ ОПЕРАЦИИ
 ──────────────
   Программа ведёт журнал всех операций (last_operation.json).
-  Кнопка «↶ Отменить последнюю операцию»:
     • Копирование   → удаляет созданные копии.
     • Перемещение   → возвращает объекты на место.
     • Удаление      → НЕ ОТКАТЫВАЕТСЯ, восстановите
@@ -486,8 +1065,7 @@ ArtFlow Manager — краткое руководство
 ВСПЛЫВАЮЩИЕ ПОДСКАЗКИ
 ─────────────────────
   При наведении мыши на элементы управления появляются
-  краткие пояснения.
-  Отключить/включить можно в ⚙ Настройках.
+  краткие пояснения. Отключить/включить можно в ⚙ Настройках.
 
 ═══════════════════════════════════════════════════════════
 
@@ -578,7 +1156,6 @@ class AboutDialog(tk.Toplevel):
         tk.Label(self, text=APP_COPYRIGHT, font=("Segoe UI", 9),
                  fg="#777").pack(anchor=tk.W, padx=20)
 
-        # Кнопка OK — крупная, читаемая
         btn = tk.Frame(self)
         btn.pack(fill=tk.X, side=tk.BOTTOM, pady=15, padx=20)
         tk.Button(btn, text="OK", command=self.destroy,
@@ -674,8 +1251,8 @@ class ArticleListDialog(tk.Toplevel):
                 if col is None: return
                 items = load_list_from_csv(fp, col)
             elif kind == 'xlsx':
-                if not HAS_XLSX:
-                    messagebox.showerror('Нет библиотеки', 'Для .xlsx требуется openpyxl.\n\nУстановите:\npip install openpyxl')
+                if not HAS_OPENPYXL:
+                    messagebox.showerror('Нет библиотеки', XLSX_UNAVAILABLE_MSG)
                     return
                 fp = filedialog.askopenfilename(title='Выберите Excel файл',
                     filetypes=[('Excel', '*.xlsx'), ('Все файлы', '*.*')])
@@ -685,7 +1262,7 @@ class ArticleListDialog(tk.Toplevel):
                 items = load_list_from_xlsx(fp, col)
             elif kind == 'docx':
                 if not HAS_DOCX:
-                    messagebox.showerror('Нет библиотеки', 'Для .docx требуется python-docx.\n\nУстановите:\npip install python-docx')
+                    messagebox.showerror('Нет библиотеки', DOCX_UNAVAILABLE_MSG)
                     return
                 fp = filedialog.askopenfilename(title='Выберите Word файл',
                     filetypes=[('Word', '*.docx'), ('Все файлы', '*.*')])
@@ -743,7 +1320,7 @@ class ScanSettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.app = app_ref
         self.title("Настройки сканирования")
-        self.geometry("560x680"); self.resizable(False, False)
+        self.geometry("580x720"); self.resizable(False, False)
         self.transient(parent); self.grab_set()
         self.result = None
         self.current = dict(current)
@@ -763,7 +1340,7 @@ class ScanSettingsDialog(tk.Toplevel):
         tk.Label(content, text="Шаблон поиска:", font=("Segoe UI", 9, "bold")).pack(anchor=tk.W)
         tk.Label(content, text="Пример: *_01 или *_pr или *.psd", fg="#666", font=("Segoe UI", 8)).pack(anchor=tk.W)
         self.entry_mask = tk.Entry(content, font=("Consolas", 10)); self.entry_mask.pack(fill=tk.X, pady=(2, 6))
-        self._tt(self.entry_mask, "Маска имени файла.\n*_01 — оканчивается на _01\n*_pr — оканчивается на _pr\n*.psd — расширение psd\n*test* — содержит test")
+        self._tt(self.entry_mask, "Маска имени файла.\n*_01 — оканчивается на _01\n*_pr — оканчивается на _pr\n*.psd — расширение psd\n*test* — содержит test\n\n*_01 также находит _1 и _001;\n_02_2 считается как _02\n(числовой режим, галочка ниже)")
         tk.Label(content, text="Расширения:", font=("Segoe UI", 9, "bold")).pack(anchor=tk.W)
         self.ext_choice = tk.StringVar(value=EXT_ALL)
         for ext in [EXT_ALL, EXT_IMAGES, EXT_JPG, EXT_PNG, EXT_CUSTOM]:
@@ -800,6 +1377,15 @@ class ScanSettingsDialog(tk.Toplevel):
         self.find_mode = tk.StringVar(value="not_exists")
         tk.Radiobutton(content, text="Где они ЕСТЬ", variable=self.find_mode, value="exists").pack(anchor=tk.W, padx=10)
         tk.Radiobutton(content, text="Где их НЕТ", variable=self.find_mode, value="not_exists").pack(anchor=tk.W, padx=10)
+        self.norm_var = tk.BooleanVar(value=True)
+        chk_norm = tk.Checkbutton(content, text="Считать 1 = 01, _02_2 = _02",
+                                  variable=self.norm_var, font=("Segoe UI", 9, "bold"))
+        chk_norm.pack(anchor=tk.W, pady=(4, 0))
+        self._tt(chk_norm, "Числовой режим для масок вида *_NN:\n"
+                           "*_01 находит _01, _1, _001;\n"
+                           "файл _02_2 считается файлом _02.\n"
+                           "На прочие маски (*_pr, *.psd, abc*, *test*)\n"
+                           "не влияет.")
         ttk.Separator(content, orient='horizontal').pack(fill=tk.X, pady=4)
         self.use_list_var = tk.BooleanVar(value=False)
         chk_list = tk.Checkbutton(content, text="Использовать фильтр по списку артикулов",
@@ -850,6 +1436,7 @@ class ScanSettingsDialog(tk.Toplevel):
         self.compare_var.set(s.get('compare', False))
         self.compare_mode.set(s.get('compare_mode', 'missing_pair'))
         self.find_mode.set(s.get('find_mode', 'not_exists'))
+        self.norm_var.set(s.get('mask_normalize', True))
         self.use_list_var.set(s.get('use_list', False))
         self._on_ext(); self._on_compare(); self._update_list_info()
 
@@ -880,6 +1467,7 @@ class ScanSettingsDialog(tk.Toplevel):
         self.result = {'mask': mask, 'compare_mask': cmask,
             'compare': self.compare_var.get(), 'compare_mode': self.compare_mode.get(),
             'find_mode': self.find_mode.get(), 'ext_choice': ch,
+            'mask_normalize': self.norm_var.get(),
             'custom_ext': self.entry_custom_ext.get(), 'exts': exts,
             'use_list': self.use_list_var.get(),
             'list_articles': list(self.current.get('list_articles', [])),
@@ -1061,8 +1649,8 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("1000x900")
-        self.root.minsize(900, 780)
+        self.root.geometry("1280x900")
+        self.root.minsize(1000, 780)
 
         self.log_queue = queue.Queue()
         self.is_processing = False
@@ -1092,6 +1680,9 @@ class App:
         self.file_replace_from = tk.StringVar(value="")
         self.file_replace_to = tk.StringVar(value="")
         self.file_add_position = tk.StringVar(value="suffix")
+        # Нормализация номера в имени файла (_1 -> _01, _001 -> _01, _02_2 -> _02_2)
+        self.file_normalize = tk.BooleanVar(value=False)
+        self.file_normalize_number = tk.StringVar(value="")
         self.file_filter_mode = tk.StringVar(value="all")
 
         self.editor_filter_exts = tk.StringVar(value="")
@@ -1116,8 +1707,23 @@ class App:
         self.tooltips_enabled = self.general_settings.get('show_tooltips', True)
         self.build_ui()
 
+        self._report_libraries_at_startup()
+
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.root.after(100, self.poll_queue)
+
+    def _report_libraries_at_startup(self):
+        """Диагностика окружения при старте: консоль + статус-бар + журнал скана."""
+        log_libraries_report()
+        self.status_var.set("Библиотеки: " + libraries_status_text())
+        self.log_message("scan", "=== ArtFlow Manager v" + __version__ + " ===")
+        self.log_message("scan", "Библиотеки: " + libraries_status_text())
+        if not HAS_SEND2TRASH:
+            self.log_message("scan", "[!] send2trash не найден — действия «Удалить» заблокированы.")
+        if not HAS_OPENPYXL:
+            self.log_message("scan", "[!] openpyxl не найден — чтение списков .xlsx недоступно.")
+        if not HAS_DOCX:
+            self.log_message("scan", "[!] python-docx не найден — чтение списков .docx недоступно.")
 
     def _tt(self, widget, text):
         ToolTip(widget, text, self)
@@ -1165,6 +1771,8 @@ class App:
             self.file_replace_from.set(es.get('file_replace_from', ''))
             self.file_replace_to.set(es.get('file_replace_to', ''))
             self.file_add_position.set(es.get('file_add_position', 'suffix'))
+            self.file_normalize.set(es.get('file_normalize', False))
+            self.file_normalize_number.set(es.get('file_normalize_number', ''))
             self.file_filter_mode.set(es.get('file_filter_mode', 'all'))
             self.editor_where.set(es.get('where', 'other'))
             self.editor_dest_path.set(es.get('dest_path', ''))
@@ -1196,6 +1804,8 @@ class App:
                 'file_replace_from': self.file_replace_from.get(),
                 'file_replace_to': self.file_replace_to.get(),
                 'file_add_position': self.file_add_position.get(),
+                'file_normalize': self.file_normalize.get(),
+                'file_normalize_number': self.file_normalize_number.get(),
                 'file_filter_mode': self.file_filter_mode.get(),
                 'where': self.editor_where.get(), 'dest_path': self.editor_dest_path.get(),
                 'skip_existing': self.editor_skip_existing.get(),
@@ -1220,11 +1830,10 @@ class App:
 
     # ---------- UI ----------
     def build_ui(self):
-        # === Строка 1 (верхняя): справа кнопки Настройки, Справка, О программе ===
+        # Верхняя панель кнопок — на всю ширину
         top_buttons = tk.Frame(self.root)
         top_buttons.pack(fill=tk.X, padx=10, pady=(10, 2))
 
-        # Спайсер слева
         tk.Frame(top_buttons).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         btn_gen = tk.Button(top_buttons, text="⚙ Настройки", command=self.open_general_settings)
@@ -1237,7 +1846,7 @@ class App:
         btn_about.pack(side=tk.LEFT)
         self._tt(btn_about, "Сведения о программе")
 
-        # === Строка 2: Папка + поле пути + Обзор ===
+        # Строка пути
         top_path = tk.Frame(self.root)
         top_path.pack(fill=tk.X, padx=10, pady=(2, 8))
 
@@ -1251,7 +1860,7 @@ class App:
         btn_browse.pack(side=tk.LEFT)
         self._tt(btn_browse, "Выбрать корневую папку в диалоге")
 
-        # === Аудит ===
+        # Аудит — на всю ширину
         box_scan = tk.LabelFrame(self.root, text=" Аудит (сканирование) ",
                                  font=("Segoe UI", 9, "bold"), fg="#e65100", padx=8, pady=6)
         box_scan.pack(fill=tk.X, padx=10, pady=(0, 5))
@@ -1273,9 +1882,22 @@ class App:
                                       fg="#444", font=("Segoe UI", 8))
         self.lbl_scan_info.pack(fill=tk.X, pady=(6, 0))
 
-        self._build_editor_block()
-        self._build_notebook()
+        # Сплиттер: редактор слева, логи справа
+        self.paned = tk.PanedWindow(self.root, orient=tk.HORIZONTAL,
+                                     sashrelief=tk.RAISED, sashwidth=6,
+                                     bg="#e0e0e0")
+        self.paned.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 5))
 
+        self.left_panel = tk.Frame(self.paned)
+        self.paned.add(self.left_panel, minsize=500, width=800, stretch="always")
+
+        self.right_panel = tk.Frame(self.paned)
+        self.paned.add(self.right_panel, minsize=250, width=430, stretch="never")
+
+        self._build_editor_block(self.left_panel)
+        self._build_notebook(self.right_panel)
+
+        # Статус-строка
         status = tk.Frame(self.root, bg="#eceff1")
         status.pack(fill=tk.X, side=tk.BOTTOM)
         tk.Label(status, textvariable=self.status_var, anchor=tk.W,
@@ -1287,17 +1909,19 @@ class App:
 
         for var in (self.folder_replace_from, self.folder_replace_to, self.folder_add_position,
                     self.file_replace_from, self.file_replace_to, self.file_add_position,
-                    self.editor_dest_path, self.editor_update_date):
-            var.trace_add("write", lambda *a: self._update_examples())
+                    self.file_normalize, self.file_normalize_number,
+                    self.editor_dest_path, self.editor_update_date,
+                    self.editor_where, self.folder_action, self.file_action):
+            var.trace_add("write", lambda *a: self.update_editor_state())
 
         self.update_scan_info()
         self.update_editor_state()
 
-    def _build_editor_block(self):
-        box = tk.LabelFrame(self.root, text=" Редактор ",
+    def _build_editor_block(self, parent):
+        box = tk.LabelFrame(parent, text=" Редактор ",
                             font=("Segoe UI", 9, "bold"), fg="#2e7d32",
                             padx=8, pady=6)
-        box.pack(fill=tk.BOTH, expand=False, padx=10, pady=(0, 5))
+        box.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
 
         row_src = tk.Frame(box); row_src.pack(fill=tk.X, pady=(0, 3))
         tk.Label(row_src, text="Источник:", width=15, anchor=tk.W).pack(side=tk.LEFT)
@@ -1327,7 +1951,6 @@ class App:
         self.btn_manual.pack(side=tk.LEFT)
         self._tt(self.btn_manual, "Выбрать папку вручную")
 
-        # Работа с ПАПКАМИ
         box_f = tk.LabelFrame(box, text=" Работа с папками ",
                               font=("Segoe UI", 9, "bold"), fg="#1565c0", padx=8, pady=4)
         box_f.pack(fill=tk.X, pady=(0, 4))
@@ -1340,14 +1963,19 @@ class App:
 
         row_fa = tk.Frame(box_f); row_fa.pack(fill=tk.X, pady=(3, 2))
         tk.Label(row_fa, text="Действие:", width=15, anchor=tk.W).pack(side=tk.LEFT)
+        self.rb_folder_delete = None
         for val, label, tip in [
             ('copy', 'Копировать', "Создать копию папки"),
             ('move', 'Переместить', "Переместить папку"),
             ('delete', 'Удалить (в корзину)', "Удалить папку в Корзину Windows")]:
+            if val == 'delete' and not HAS_SEND2TRASH:
+                tip += "\nНедоступно: не установлена send2trash"
             rb = tk.Radiobutton(row_fa, text=label, variable=self.folder_action, value=val,
                                 command=self.update_editor_state)
             rb.pack(side=tk.LEFT, padx=(0, 15))
             self._tt(rb, tip)
+            if val == 'delete':
+                self.rb_folder_delete = rb
 
         row_fn = tk.Frame(box_f); row_fn.pack(fill=tk.X, pady=(2, 0))
         tk.Label(row_fn, text="Изменить имя:", width=15, anchor=tk.W).pack(side=tk.LEFT)
@@ -1364,12 +1992,12 @@ class App:
         self.frame_folder_add_pos = tk.Frame(row_fn)
         rb_fp = tk.Radiobutton(self.frame_folder_add_pos, text="В начало",
                                variable=self.folder_add_position, value="prefix",
-                               command=self._update_examples)
+                               command=self.update_editor_state)
         rb_fp.pack(side=tk.LEFT, padx=(4, 4))
         self._tt(rb_fp, "Добавить подстроку в начало имени папки")
         rb_fs = tk.Radiobutton(self.frame_folder_add_pos, text="В конец",
                                variable=self.folder_add_position, value="suffix",
-                               command=self._update_examples)
+                               command=self.update_editor_state)
         rb_fs.pack(side=tk.LEFT)
         self._tt(rb_fs, "Добавить подстроку в конец имени папки")
 
@@ -1383,7 +2011,6 @@ class App:
                                            font=("Segoe UI", 8), anchor=tk.W, justify=tk.LEFT)
         self.lbl_folder_explain.pack(anchor=tk.W)
 
-        # Работа с ФАЙЛАМИ
         box_ff = tk.LabelFrame(box, text=" Работа с файлами внутри ",
                                font=("Segoe UI", 9, "bold"), fg="#6a1b9a", padx=8, pady=4)
         box_ff.pack(fill=tk.X, pady=(4, 4))
@@ -1410,14 +2037,19 @@ class App:
         self._build_filters(self.frame_filters)
         row_ffa = tk.Frame(box_ff); row_ffa.pack(fill=tk.X, pady=(3, 2))
         tk.Label(row_ffa, text="Действие:", width=15, anchor=tk.W).pack(side=tk.LEFT)
+        self.rb_file_delete = None
         for val, label, tip in [
             ('copy', 'Копировать', "Создать копию файла"),
             ('move', 'Переместить', "Переместить файл"),
             ('delete', 'Удалить (в корзину)', "Удалить файл в Корзину Windows")]:
+            if val == 'delete' and not HAS_SEND2TRASH:
+                tip += "\nНедоступно: не установлена send2trash"
             rb = tk.Radiobutton(row_ffa, text=label, variable=self.file_action, value=val,
                                 command=self.update_editor_state)
             rb.pack(side=tk.LEFT, padx=(0, 15))
             self._tt(rb, tip)
+            if val == 'delete':
+                self.rb_file_delete = rb
         row_ffn = tk.Frame(box_ff); row_ffn.pack(fill=tk.X, pady=(2, 0))
         tk.Label(row_ffn, text="Изменить имя:", width=15, anchor=tk.W).pack(side=tk.LEFT)
         tk.Label(row_ffn, text="Заменить").pack(side=tk.LEFT)
@@ -1433,14 +2065,41 @@ class App:
         self.frame_file_add_pos = tk.Frame(row_ffn)
         rb_fp2 = tk.Radiobutton(self.frame_file_add_pos, text="В начало",
                                 variable=self.file_add_position, value="prefix",
-                                command=self._update_examples)
+                                command=self.update_editor_state)
         rb_fp2.pack(side=tk.LEFT, padx=(4, 4))
         self._tt(rb_fp2, "Добавить подстроку в начало имени файла")
         rb_fs2 = tk.Radiobutton(self.frame_file_add_pos, text="В конец",
                                 variable=self.file_add_position, value="suffix",
-                                command=self._update_examples)
+                                command=self.update_editor_state)
         rb_fs2.pack(side=tk.LEFT)
         self._tt(rb_fs2, "Добавить подстроку в конец имени файла")
+        row_ffnorm = tk.Frame(box_ff); row_ffnorm.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(row_ffnorm, text="", width=15).pack(side=tk.LEFT)
+        self.chk_file_normalize = tk.Checkbutton(row_ffnorm,
+            text="Нормализовать номер:   _1 → _01,   _001 → _01",
+            variable=self.file_normalize, command=self.update_editor_state)
+        self.chk_file_normalize.pack(side=tk.LEFT)
+        self._tt(self.chk_file_normalize,
+                 "Привести номер в имени файла к двузначному виду.\n"
+                 "Работает ВМЕСТО «Заменить … на …» (те поля блокируются).\n"
+                 "Имя должно разбираться как <папка>_<номер>[_<вариант>]:\n"
+                 "  19159_1.jpg   → 19159_01.jpg\n"
+                 "  36999_5_1.jpg → 36999_05_1.jpg  (вариант _1 сохраняется)\n"
+                 "  32477_02_2.jpg — без изменений (номер уже правильный)\n"
+                 "Прочие файлы (19159_pr.jpg) не трогаются.")
+        tk.Label(row_ffnorm, text="только №:").pack(side=tk.LEFT, padx=(10, 2))
+        self.entry_file_normalize_number = tk.Entry(row_ffnorm,
+            textvariable=self.file_normalize_number, width=5)
+        self.entry_file_normalize_number.pack(side=tk.LEFT)
+        self._bind_entry(self.entry_file_normalize_number)
+        self._tt(self.entry_file_normalize_number,
+                 "Нормализовать только этот номер (например 1).\nПусто — все номера.")
+        self.btn_preview_norm = tk.Button(row_ffnorm, text="👁 Предпросмотр",
+                                          command=self.preview_normalize)
+        self.btn_preview_norm.pack(side=tk.LEFT, padx=(10, 0))
+        self._tt(self.btn_preview_norm,
+                 "Показать в журнале редактора «было → станет».\n"
+                 "Ничего не меняет — только отчёт.")
         row_ffi = tk.Frame(box_ff); row_ffi.pack(fill=tk.X, pady=(2, 0))
         tk.Label(row_ffi, text="", width=15).pack(side=tk.LEFT)
         ffi_inner = tk.Frame(row_ffi); ffi_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -1451,7 +2110,6 @@ class App:
                                          font=("Segoe UI", 8), anchor=tk.W, justify=tk.LEFT)
         self.lbl_file_explain.pack(anchor=tk.W)
 
-        # Куда
         box_where = tk.LabelFrame(box, text=" Куда ", font=("Segoe UI", 9, "bold"),
                                   fg="#333", padx=8, pady=4)
         box_where.pack(fill=tk.X, pady=(4, 4))
@@ -1472,7 +2130,6 @@ class App:
         rb_same.pack(side=tk.LEFT)
         self._tt(rb_same, "Работать в исходной папке (только переименование)")
 
-        # Опции
         row_opt = tk.Frame(box); row_opt.pack(fill=tk.X, pady=(4, 0))
         tk.Label(row_opt, text="Опции:", width=15, anchor=tk.W).pack(side=tk.LEFT)
         self.chk_skip = tk.Checkbutton(row_opt, text="Пропускать существующие",
@@ -1480,15 +2137,15 @@ class App:
         self.chk_skip.pack(side=tk.LEFT, padx=(0, 15))
         self._tt(self.chk_skip, "Не перезаписывать, если объект\nс таким именем уже есть")
         self.chk_date = tk.Checkbutton(row_opt, text="Обновлять дату файлов",
-                                       variable=self.editor_update_date)
+                                       variable=self.editor_update_date,
+                                       command=self.update_editor_state)
         self.chk_date.pack(side=tk.LEFT, padx=(0, 15))
-        self._tt(self.chk_date, "После операции проставить текущую дату\nна файлы")
+        self._tt(self.chk_date, "Обновить дату файлов до текущей.\nЕсли имя не указано — только обновление даты.")
         self.chk_struct = tk.Checkbutton(row_opt, text="Сохранять структуру подпапок",
                                          variable=self.editor_keep_structure)
         self.chk_struct.pack(side=tk.LEFT)
         self._tt(self.chk_struct, "При копировании в другую папку\nсохранять вложенность папок")
 
-        # Кнопки
         row_run = tk.Frame(box); row_run.pack(fill=tk.X, pady=(6, 0))
         self.btn_apply = tk.Button(row_run, text="▶ Применить",
                                    command=self.start_editor, bg="#c8e6c9", width=18)
@@ -1524,7 +2181,7 @@ class App:
         self._bind_entry(e); self._tt(e, "Список расширений через запятую")
         tk.Label(r1, text="Маска:").pack(side=tk.LEFT, padx=(10, 0))
         e = tk.Entry(r1, textvariable=self.editor_filter_mask, width=18); e.pack(side=tk.LEFT, padx=4)
-        self._bind_entry(e); self._tt(e, "Маска имени файла (например, *_01)")
+        self._bind_entry(e); self._tt(e, "Маска имени файла (например, *_01).\nБез точки в маске сравнивается имя БЕЗ расширения.\n*_01 находит _01, _1, _001 и _02_2 как _02.")
         r2 = tk.Frame(parent); r2.pack(fill=tk.X, pady=1)
         tk.Label(r2, text="Размер КБ:", width=15, anchor=tk.W).pack(side=tk.LEFT)
         tk.Label(r2, text="от").pack(side=tk.LEFT)
@@ -1549,9 +2206,25 @@ class App:
         tk.Label(r4, text="до").pack(side=tk.LEFT)
         e = tk.Entry(r4, textvariable=self.editor_filter_date_mod_to, width=13); e.pack(side=tk.LEFT, padx=3)
         self._bind_entry(e)
+        # ---- Подсказка форматов дат: grid, ровный столбик ----
+        tip = tk.Frame(parent)
+        tip.pack(fill=tk.X, pady=(3, 0), padx=15)
+        tip.columnconfigure(1, weight=0)
+        tk.Label(tip, text="Форматы дат:",
+                 fg="#888", font=("Segoe UI", 7),
+                 anchor=tk.W, justify=tk.LEFT
+                 ).grid(row=0, column=0, sticky=tk.W)
+        tk.Label(tip, text="01.01.2025, 01-01-2025, 01/01/2025",
+                 fg="#888", font=("Segoe UI", 7),
+                 anchor=tk.W, justify=tk.LEFT
+                 ).grid(row=0, column=1, sticky=tk.W, padx=(4, 0))
+        tk.Label(tip, text="2025.01.01, 2025-01-01, 2025/01/01",
+                 fg="#888", font=("Segoe UI", 7),
+                 anchor=tk.W, justify=tk.LEFT
+                 ).grid(row=1, column=1, sticky=tk.W, padx=(4, 0))
 
-    def _build_notebook(self):
-        nb_frame = tk.Frame(self.root); nb_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(5, 5))
+    def _build_notebook(self, parent):
+        nb_frame = tk.Frame(parent); nb_frame.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
         self.notebook = ttk.Notebook(nb_frame); self.notebook.pack(fill=tk.BOTH, expand=True)
         tab1 = tk.Frame(self.notebook); self.notebook.add(tab1, text=" Сканирование — отчёт ")
         bar1 = tk.Frame(tab1); bar1.pack(fill=tk.X, pady=(4, 0))
@@ -1676,7 +2349,7 @@ class App:
         self.root.wait_window(dlg)
         if dlg.result:
             self.scan_settings.update(dlg.result)
-            self.update_scan_info(); self.save_settings(); self._update_examples()
+            self.update_scan_info(); self.save_settings(); self.update_editor_state()
 
     def open_general_settings(self):
         dlg = GeneralSettingsDialog(self.root, self.general_settings, self)
@@ -1706,6 +2379,9 @@ class App:
         else:
             mode = "ЕСТЬ" if s.get('find_mode') == 'exists' else "НЕТ"
             txt = f"Скан: поиск | {s['mask']} | где {mode} | {ext_str}"
+        if parse_number_mask(s.get('mask', '')) is not None or \
+           (s.get('compare') and parse_number_mask(s.get('compare_mask', '')) is not None):
+            txt += " | номера: " + ("ВКЛ" if s.get('mask_normalize', True) else "ВЫКЛ")
         if s.get('use_list'):
             n = len(s.get('list_articles', []))
             mm = 'точн' if s.get('list_match') == 'exact' else 'содерж'
@@ -1763,6 +2439,85 @@ class App:
             if add_position == "prefix": return ren_to + base
             return base + ren_to
         return base
+
+    def _get_normalize_want(self):
+        """Поле «только №» -> (номер | None, текст ошибки | None)."""
+        raw = self.file_normalize_number.get().strip() if hasattr(self, 'file_normalize_number') else ""
+        if not raw:
+            return None, None
+        try:
+            num = int(raw)
+            if num < 0: raise ValueError
+        except ValueError:
+            return None, (f"Номер «{raw}» — нужно целое неотрицательное число\n"
+                          f"(например 1 — нормализовать только номер 01).")
+        return num, None
+
+    def preview_normalize(self):
+        """Предпросмотр нормализации номера: только пишет в журнал, ничего не меняет."""
+        if self.is_processing:
+            messagebox.showinfo("Занято", "Дождитесь завершения текущей операции.")
+            return
+        want, err = self._get_normalize_want()
+        if err:
+            messagebox.showerror("Ошибка", err); return
+        source_items, err = self._get_source_items()
+        if err:
+            messagebox.showerror("Ошибка", err); return
+        filters = None
+        if self.file_filter_mode.get() == "filtered":
+            filters, ferr = self._parse_filters()
+            if ferr == "CANCEL": return
+            if ferr:
+                messagebox.showerror("Ошибка даты", ferr); return
+
+        LIMIT = 500
+        lines = []
+        n_change = n_same = n_notnum = n_exists = n_missing = 0
+        for rec in source_items:
+            folder_name = os.path.basename(os.path.normpath(rec['folder_abs']))
+            for fname in rec.get('files', []):
+                src_file = os.path.join(rec['folder_abs'], fname)
+                if not os.path.isfile(src_file):
+                    n_missing += 1
+                    continue
+                if (self.file_filter_mode.get() == "filtered"
+                        and not self._file_matches_filters(src_file, filters)):
+                    continue
+                new_name = normalize_filename(fname, folder_name, want)
+                if new_name is None:
+                    n_notnum += 1
+                    if len(lines) < LIMIT:
+                        lines.append(f"  [~] {fname}  →  (не разбирается как "
+                                     f"«{folder_name}_<номер>» — не трогаем)")
+                elif new_name == fname:
+                    n_same += 1
+                    if len(lines) < LIMIT:
+                        lines.append(f"  [=] {fname}  →  {new_name}   (без изменений)")
+                elif os.path.exists(os.path.join(rec['folder_abs'], new_name)):
+                    n_exists += 1
+                    if len(lines) < LIMIT:
+                        lines.append(f"  [!] {fname}  →  {new_name}   (уже существует — будет пропущен)")
+                else:
+                    n_change += 1
+                    if len(lines) < LIMIT:
+                        lines.append(f"  [+] {fname}  →  {new_name}")
+
+        total = n_change + n_same + n_notnum + n_exists
+        self.log_message("edit", "")
+        self.log_message("edit", "=== ПРЕДПРОСМОТР НОРМАЛИЗАЦИИ НОМЕРА (ничего не изменено) ===")
+        self.log_message("edit", "Номер: " + ("любой" if want is None else str(want).zfill(2)))
+        for ln in lines:
+            self.log_message("edit", ln)
+        if total > LIMIT:
+            self.log_message("edit", f"  … показано {LIMIT} строк из {total}")
+        if n_missing > 0:
+            self.log_message("edit", f"  (пропущено несуществующих файлов: {n_missing})")
+        self.log_message("edit",
+                         f"Итого: переименовать {n_change}, без изменений {n_same}, "
+                         f"не число {n_notnum}, имя занято {n_exists}")
+        self.log_message("edit", "=" * 55)
+        self.status_var.set(f"Предпросмотр нормализации: переименовать {n_change}")
 
     def _update_folder_example(self):
         if not hasattr(self, 'lbl_folder_example'): return
@@ -1840,6 +2595,25 @@ class App:
             self.lbl_file_example.config(text=f"Пример: {src_full} → (в корзину)")
             self.lbl_file_explain.config(text="Файл будет удалён в Корзину Windows.")
             return
+        if self.file_normalize.get():
+            # Предпросмотр нормализации номера: _1 → _01, _001 → _01, _02_2 → _02_2
+            want, _err = self._get_normalize_want()
+            folder_sample = self._get_sample_folder_name()
+            norm_full = normalize_filename(src_full, folder_sample, want)
+            if norm_full is None:
+                example = (f"Пример: {src_full} → (не разбирается как "
+                           f"«{folder_sample}_<номер>» — не трогаем)")
+                explain = "Нормализация номера: такой файл останется с прежним именем."
+            elif norm_full == src_full:
+                example = f"Пример: {src_full} → {norm_full}   (номер уже правильный)"
+                explain = "Нормализация номера: имя не изменится."
+            else:
+                example = f"Пример: {src_full} → {norm_full}"
+                explain = ("Нормализация номера: номер станет двузначным, "
+                           "вариант после него (_2, _1) сохранится.")
+            self.lbl_file_example.config(text=example)
+            self.lbl_file_explain.config(text=explain)
+            return
         new_base = self._apply_rename_all(base, ren_from, ren_to, add_pos)
         dst_full = new_base + ext
         changed = (new_base != base)
@@ -1859,6 +2633,8 @@ class App:
         else: act = ""
         if not ren_from and not ren_to:
             name = "Имя файла не изменится."
+            if upd_date:
+                act = "Дата файла будет обновлена."
         elif ren_from and not ren_to:
             name = f"Все «{ren_from}» удалятся из имени."
         elif not ren_from and ren_to:
@@ -1871,28 +2647,45 @@ class App:
         if where == "same" and not changed and action in ("copy", "move"):
             if upd_date:
                 act = "Имя не изменится. Копия не создастся — файл уже на месте, но дата файла будет обновлена."
+                name = ""
             else:
                 act = "Имя не изменится. Копия в ту же папку невозможна — файл уже на месте."
-            name = ""
+                name = ""
         self.lbl_file_explain.config(text=(act + " " + name).strip())
 
-    def _update_examples(self):
-        self._update_folder_example()
-        self._update_file_example()
-
     def update_editor_state(self):
+        # === Удаление доступно только при наличии send2trash ===
+        if not HAS_SEND2TRASH:
+            if self.folder_action.get() == 'delete':
+                self.folder_action.set('copy')
+            if self.file_action.get() == 'delete':
+                self.file_action.set('copy')
+        st_del = tk.NORMAL if HAS_SEND2TRASH else tk.DISABLED
+        for rb in (getattr(self, 'rb_folder_delete', None),
+                   getattr(self, 'rb_file_delete', None)):
+            if rb is not None:
+                rb.config(state=st_del)
+
+        # === Работа с папками ===
         folder_ok = self.work_folders.get()
         folder_action = self.folder_action.get()
         st_f = tk.NORMAL if folder_ok else tk.DISABLED
         for w in [self.entry_folder_from, self.entry_folder_to]:
             w.config(state=st_f)
 
+        # === Работа с файлами ===
         files_blocked_by_delete = (folder_ok and folder_action == 'delete')
         if files_blocked_by_delete: self.work_files.set(False)
         file_ok = self.work_files.get() and not files_blocked_by_delete
         st_ff = tk.NORMAL if file_ok else tk.DISABLED
+        norm_on = file_ok and self.file_normalize.get()
+        # При включённой нормализации номера ручная замена «Заменить … на …» не используется.
+        st_ren = tk.DISABLED if norm_on else st_ff
         for w in [self.entry_file_from, self.entry_file_to]:
-            w.config(state=st_ff)
+            w.config(state=st_ren)
+        self.chk_file_normalize.config(state=st_ff)
+        self.entry_file_normalize_number.config(state=tk.NORMAL if norm_on else tk.DISABLED)
+        self.btn_preview_norm.config(state=tk.NORMAL if norm_on else tk.DISABLED)
         self.rb_file_all.config(state=st_ff)
         self.rb_file_filtered.config(state=st_ff)
         if files_blocked_by_delete:
@@ -1930,18 +2723,28 @@ class App:
         self.entry_dst.config(state=st)
         self.btn_dst.config(state=st)
 
+        # === Логика блокировки ===
         block_reason = None
         if not self.work_folders.get() and not self.work_files.get():
             block_reason = "Включите хотя бы одно действие — папки или файлы"
         if self.editor_source.get() == "scan" and self.last_scan_results and not self.checked_scan_indices:
             block_reason = "Отметьте хотя бы одну папку в таблице"
-        if block_reason is None and self.editor_where.get() == "same":
+
+        same = self.editor_where.get() == "same"
+        upd_date = self.editor_update_date.get()
+
+        if block_reason is None and same:
             if self.work_folders.get() and self.folder_action.get() in ('copy', 'move'):
                 if not self.folder_replace_from.get() and not self.folder_replace_to.get():
                     block_reason = "Папки: имя не меняется — копия/перемещение в ту же папку невозможны"
             if block_reason is None and self.work_files.get() and self.file_action.get() in ('copy', 'move'):
-                if not self.file_replace_from.get() and not self.file_replace_to.get():
+                if (not self.file_replace_from.get() and not self.file_replace_to.get()
+                        and not upd_date and not self.file_normalize.get()):
                     block_reason = "Файлы: имя не меняется — копия/перемещение в ту же папку невозможны"
+
+        if (block_reason is None and not HAS_SEND2TRASH
+                and (self.folder_action.get() == 'delete' or self.file_action.get() == 'delete')):
+            block_reason = "Удаление недоступно: не установлена send2trash"
 
         if block_reason:
             self.btn_apply.config(state=tk.DISABLED)
@@ -1950,7 +2753,8 @@ class App:
             self.btn_apply.config(state=tk.NORMAL)
             self.lbl_editor_info.config(text=f"Записей: {len(self.last_scan_results)}")
 
-        self._update_examples()
+        self._update_folder_example()
+        self._update_file_example()
 
     def update_journal_label(self):
         j = load_journal()
@@ -2023,6 +2827,10 @@ class App:
         match_main = make_matcher(mask)
         match_cmp = make_matcher(cmask) if compare else None
         suf_main = make_suffix(mask); suf_cmp = make_suffix(cmask) if compare else ''
+        # Числовой режим: маски вида *_NN сравниваются как числа (см. split_numbered)
+        normalize = st.get('mask_normalize', True)
+        num_main = parse_number_mask(mask) if normalize else None
+        num_cmp = parse_number_mask(cmask) if (compare and normalize) else None
         total_folders = 0; total_main = 0; total_cmp = 0
         found = []; missing = []; results = []; skipped_by_list = 0
         interrupted = False
@@ -2030,6 +2838,8 @@ class App:
         while stack:
             if self.stop_requested: interrupted = True; break
             abs_path, rel_path = stack.pop()
+            # Имя папки нужно ДО чтения файлов: в числовом режиме оно якорь артикула
+            folder_name = os.path.basename(os.path.normpath(abs_path))
             try:
                 with os.scandir(abs_path) as it:
                     dirs, main_a, cmp_a, all_files = [], set(), set(), []
@@ -2043,13 +2853,19 @@ class App:
                         if dot > 0: np, ep = fname[:dot], fname[dot:].lower()
                         else: np, ep = fname, ''
                         if exts is not None and ep not in exts: continue
-                        if match_main(np, ep):
+                        if num_main is not None:
+                            if matches_number_mask(np, folder_name, num_main):
+                                total_main += 1; main_a.add(folder_name)
+                        elif match_main(np, ep):
                             total_main += 1; main_a.add(extract_article(np, suf_main))
-                        if compare and match_cmp(np, ep):
-                            total_cmp += 1; cmp_a.add(extract_article(np, suf_cmp))
+                        if compare:
+                            if num_cmp is not None:
+                                if matches_number_mask(np, folder_name, num_cmp):
+                                    total_cmp += 1; cmp_a.add(folder_name)
+                            elif match_cmp(np, ep):
+                                total_cmp += 1; cmp_a.add(extract_article(np, suf_cmp))
             except (PermissionError, FileNotFoundError, OSError): continue
             total_folders += 1
-            folder_name = os.path.basename(abs_path)
             if not folder_matches_list(folder_name):
                 skipped_by_list += 1
                 for d in dirs:
@@ -2090,6 +2906,8 @@ class App:
         else:
             q.put(("scan", f"Шаблон: {mask}"))
             if compare: q.put(("scan", f"Сравнение: {cmask}"))
+            q.put(("scan", "Нормализация номеров: " +
+                          ("ВКЛ (`_1`=`_01`, `_02_2`=`_02`)" if normalize else "ВЫКЛ")))
             if use_list:
                 mm = 'точное' if list_match == 'exact' else 'содержит'
                 q.put(("scan", f"Фильтр по списку: ВКЛ ({len(list_articles)} арт., {mm})"))
@@ -2197,7 +3015,11 @@ class App:
         return items
 
     def _parse_filters(self):
+        """Разбирает поля фильтра. Возвращает (filters_dict, error_message).
+        error_message — строка, если какая-то дата не распознана; иначе None.
+        """
         f = {}
+        # Расширения
         raw = self.editor_filter_exts.get().strip().lower()
         if raw:
             exts = set()
@@ -2207,8 +3029,10 @@ class App:
                     if not item.startswith('.'): item = '.' + item
                     exts.add(item)
             f['exts'] = exts
+        # Маска
         mask = self.editor_filter_mask.get().strip()
         if mask: f['mask'] = mask
+        # Размер
         try:
             v = self.editor_filter_size_min.get().strip()
             if v: f['size_min'] = float(v) * 1024
@@ -2217,13 +3041,41 @@ class App:
             v = self.editor_filter_size_max.get().strip()
             if v: f['size_max'] = float(v) * 1024
         except ValueError: pass
-        for key, entry in [('date_create_from', self.editor_filter_date_create_from),
-                           ('date_create_to', self.editor_filter_date_create_to),
-                           ('date_mod_from', self.editor_filter_date_mod_from),
-                           ('date_mod_to', self.editor_filter_date_mod_to)]:
-            ts = parse_date(entry.get())
-            if ts is not None: f[key] = ts
-        return f
+
+        # Даты с полным контролем форматов
+        date_fields = [
+            ('date_create_from', self.editor_filter_date_create_from, 'Дата создания (от)'),
+            ('date_create_to',   self.editor_filter_date_create_to,   'Дата создания (до)'),
+            ('date_mod_from',    self.editor_filter_date_mod_from,    'Дата изменения (от)'),
+            ('date_mod_to',      self.editor_filter_date_mod_to,      'Дата изменения (до)'),
+        ]
+        for key, entry, label in date_fields:
+            raw = entry.get().strip()
+            if not raw:
+                continue
+            ts, status = parse_date(raw)
+            if status == 'invalid':
+                return None, (f"Не удалось понять дату: «{raw}» (поле «{label}»).\n\n"
+                              f"Поддерживаются форматы:\n"
+                              f"  01.01.2025, 01-01-2025, 01/01/2025\n"
+                              f"  2025.01.01, 2025-01-01, 2025/01/01\n\n"
+                              f"Месяц всегда в середине.\n"
+                              f"Исправьте поле или очистите его, чтобы отключить фильтр.")
+            elif status == 'too_old':
+                if not messagebox.askyesno(
+                    "Очень ранняя дата",
+                    f"Дата «{raw}» (поле «{label}») слишком ранняя (до 1900 года).\n\n"
+                    f"Продолжить?"):
+                    return None, "CANCEL"
+            elif status == 'future':
+                if not messagebox.askyesno(
+                    "Дата из будущего",
+                    f"Дата «{raw}» (поле «{label}») позже, чем «сегодня + 1 год».\n\n"
+                    f"Продолжить?"):
+                    return None, "CANCEL"
+            if ts is not None:
+                f[key] = ts
+        return f, None
 
     def _file_matches_filters(self, filepath, filters):
         if not filters: return True
@@ -2232,8 +3084,20 @@ class App:
         if 'exts' in filters:
             if os.path.splitext(filepath)[1].lower() not in filters['exts']: return False
         if 'mask' in filters:
+            m = filters['mask'].strip()
             name = os.path.basename(filepath)
-            if not fnmatch.fnmatch(name.lower(), filters['mask'].lower()): return False
+            stem = os.path.splitext(name)[0]
+            # Числовая маска (*_NN) — та же логика, что и в скане: номер числом,
+            # якорь — имя папки, хвост-вариант (_02_2) игнорируется.
+            want = parse_number_mask(m) if self.scan_settings.get('mask_normalize', True) else None
+            if want is not None:
+                folder = os.path.basename(os.path.dirname(filepath))
+                if not matches_number_mask(stem, folder, want): return False
+            else:
+                # Маска с точкой (*.psd, *_01.*) — сравниваем с полным именем,
+                # без точки (*_01, *_pr, abc*, *test*) — с именем без расширения.
+                target = name if '.' in m else stem
+                if not fnmatch.fnmatch(target.lower(), m.lower()): return False
         if 'size_min' in filters and st.st_size < filters['size_min']: return False
         if 'size_max' in filters and st.st_size > filters['size_max']: return False
         if 'date_create_from' in filters and st.st_ctime < filters['date_create_from']: return False
@@ -2259,13 +3123,21 @@ class App:
                 return None, "Укажите существующую папку-источник"
             return self._collect_items_from_path(manual), None
 
-    def _count_will_change(self, source_items, is_folder, ren_from, ren_to, add_pos):
+    def _count_will_change(self, source_items, is_folder, ren_from, ren_to, add_pos,
+                           normalize=False, want=None):
         changed = 0
         if is_folder:
             for rec in source_items:
                 base = os.path.basename(rec['folder_abs'])
                 new = self._apply_rename_all(base, ren_from, ren_to, add_pos)
                 if new != base: changed += 1
+        elif normalize:
+            # Считаем по нормализации номера, а не по замене подстроки.
+            for rec in source_items:
+                folder_name = os.path.basename(os.path.normpath(rec['folder_abs']))
+                for fname in rec.get('files', []):
+                    new_name = normalize_filename(fname, folder_name, want)
+                    if new_name is not None and new_name != fname: changed += 1
         else:
             for rec in source_items:
                 for fname in rec.get('files', []):
@@ -2292,6 +3164,29 @@ class App:
         file_ren_to = self.file_replace_to.get() if self.work_files.get() else ""
         file_add_pos = self.file_add_position.get()
         file_filter_mode = self.file_filter_mode.get()
+        upd_date = self.editor_update_date.get()
+
+        # Нормализация номера (_1 → _01) — отдельная операция вместо замены подстроки.
+        file_normalize = self.file_normalize.get() if self.work_files.get() else False
+        file_norm_want, norm_err = self._get_normalize_want() if file_normalize else (None, None)
+        if norm_err:
+            messagebox.showerror("Ошибка", norm_err); return
+
+        # Безопасное удаление: без send2trash операция отклоняется целиком —
+        # удалять в обход Корзины программа не будет.
+        if (folder_action == 'delete' or file_action == 'delete') and not HAS_SEND2TRASH:
+            messagebox.showerror("Безопасное удаление недоступно", DELETE_UNAVAILABLE_MSG)
+            return
+
+        # Проверка дат в фильтре файлов (если включён режим «по фильтру»)
+        filters = None
+        if self.work_files.get() and file_filter_mode == "filtered":
+            filters, err = self._parse_filters()
+            if err == "CANCEL":
+                return
+            if err:
+                messagebox.showerror("Ошибка даты", err)
+                return
 
         if folder_action and folder_action != 'delete' and folder_ren_from and not folder_ren_to:
             base = self._get_sample_folder_name()
@@ -2312,10 +3207,12 @@ class App:
         if self.work_folders.get() and folder_action != 'delete' and folder_ren_from:
             total_changes += self._count_will_change(source_items, True, folder_ren_from, folder_ren_to, folder_add_pos)
             not_empty_ren = True
-        if self.work_files.get() and file_action != 'delete' and file_ren_from:
-            total_changes += self._count_will_change(source_items, False, file_ren_from, file_ren_to, file_add_pos)
+        if self.work_files.get() and file_action != 'delete' and (file_ren_from or file_normalize):
+            total_changes += self._count_will_change(source_items, False, file_ren_from, file_ren_to,
+                                                     file_add_pos, normalize=file_normalize,
+                                                     want=file_norm_want)
             not_empty_ren = True
-        if not_empty_ren and total_changes == 0:
+        if not_empty_ren and total_changes == 0 and not upd_date:
             if not messagebox.askyesno("Ничего не изменится",
                 "Ни в одном имени не найдено указанных подстрок для замены.\n"
                 "Переименования не будет. Файлы и папки будут скопированы/перемещены\n"
@@ -2335,10 +3232,6 @@ class App:
                 try: os.makedirs(dst, exist_ok=True)
                 except Exception as e:
                     messagebox.showerror("Ошибка", f"Не удалось создать целевую папку:\n{e}"); return
-
-        filters = None
-        if self.work_files.get() and file_filter_mode == "filtered":
-            filters = self._parse_filters()
 
         warnings = []
         if self.work_files.get() and file_action == "delete":
@@ -2362,12 +3255,13 @@ class App:
         self.progress.config(mode='determinate', value=0, maximum=100)
         self.lbl_progress.config(text="Подготовка...")
         threading.Thread(target=self._editor_worker,
-                         args=(source_items, filters), daemon=True).start()
+                         args=(source_items, filters, file_normalize, file_norm_want),
+                         daemon=True).start()
 
-    def _editor_worker(self, source_items, filters):
+    def _editor_worker(self, source_items, filters, normalize=False, norm_want=None):
         t0 = datetime.datetime.now()
         stat = {'files_ok': 0, 'folders_ok': 0, 'errors': 0, 'deleted': 0,
-                'not_renamed': 0, 'skipped_no_match': 0,
+                'not_renamed': 0, 'skipped_no_match': 0, 'skipped_no_number': 0,
                 'skipped_exists': 0, 'skipped_same': 0}
         q = self.log_queue
 
@@ -2400,6 +3294,11 @@ class App:
         if work_folders: q.put(("edit", f"Папки: {folder_action}"))
         if work_files and not (work_folders and folder_action == 'delete'):
             q.put(("edit", f"Файлы: {file_action}"))
+        if work_files and normalize and file_action != 'delete':
+            if norm_want is None: sel = "все номера"
+            else: sel = f"только номер {str(norm_want).zfill(2)}"
+            q.put(("edit", f"Файлы: НОРМАЛИЗАЦИЯ НОМЕРА (_1 → _01, _001 → _01, "
+                           f"вариант _02_2 сохраняется) — {sel}"))
         q.put(("edit", f"Всего записей: {len(source_items)}"))
         q.put(("edit", ""))
 
@@ -2419,7 +3318,8 @@ class App:
         lock = threading.Lock()
 
         use_pool = (self.general_settings.get('use_thread_pool', False)
-                    and work_files and file_action in ('copy', 'move'))
+                    and work_files and file_action in ('copy', 'move')
+                    and not (where == 'same' and upd_date))
         pool_threads = 4
         if use_pool:
             try: pool_threads = max(2, min(16, int(self.general_settings.get('thread_count', 4))))
@@ -2453,7 +3353,8 @@ class App:
                                               src_folder, rel_folder, fn,
                                               file_action, file_ren_from, file_ren_to, file_add_pos,
                                               where, dst, skip, upd_date, keep_struct,
-                                              journal, stat, lock)
+                                              journal, stat, lock,
+                                              normalize, norm_want)
                                     for fn in filtered]
                             for _ in as_completed(futs):
                                 with lock:
@@ -2467,7 +3368,8 @@ class App:
                                 self._process_file_item(src_folder, rel_folder, fname,
                                                         file_action, file_ren_from, file_ren_to, file_add_pos,
                                                         where, dst, skip, upd_date, keep_struct,
-                                                        journal, stat, None)
+                                                        journal, stat, None,
+                                                        normalize, norm_want)
                                 done += 1
                                 if done % 10 == 0 or done == total_ops:
                                     q.put(("PROGRESS", (done, total_ops)))
@@ -2499,10 +3401,13 @@ class App:
             q.put(("edit", f"  из них без переименования: {stat['not_renamed']}"))
         q.put(("edit", f"Удалено: {stat['deleted']}"))
         q.put(("edit", f"Ошибок: {stat['errors']}"))
-        total_skip = stat['skipped_no_match'] + stat['skipped_exists'] + stat['skipped_same']
+        total_skip = (stat['skipped_no_match'] + stat['skipped_no_number']
+                      + stat['skipped_exists'] + stat['skipped_same'])
         q.put(("edit", f"Пропущено всего: {total_skip}"))
         if stat['skipped_no_match'] > 0:
             q.put(("edit", f"  • «подстрока» не найдена в имени: {stat['skipped_no_match']}"))
+        if stat['skipped_no_number'] > 0:
+            q.put(("edit", f"  • номер не разобран (не <папка>_<номер>): {stat['skipped_no_number']}"))
         if stat['skipped_exists'] > 0:
             q.put(("edit", f"  • уже существует в целевой папке: {stat['skipped_exists']}"))
         if stat['skipped_same'] > 0:
@@ -2536,8 +3441,11 @@ class App:
         new_name = self._build_new_base(base, ren_from, ren_to, add_pos)
         try:
             if action == 'delete':
-                if HAS_TRASH: send2trash(src_folder)
-                else: shutil.rmtree(src_folder)
+                if not HAS_SEND2TRASH:
+                    stat['errors'] += 1
+                    q.put(("edit", f"[!] Удаление папки отменено (нет send2trash): {rel_folder}"))
+                    return
+                send2trash(src_folder)
                 stat['deleted'] += 1
                 journal['deleted'].append({'path': src_folder})
                 q.put(("edit", f"[x] Удалена папка: {rel_folder}"))
@@ -2581,12 +3489,24 @@ class App:
     def _process_file_item(self, src_folder, rel_folder, fname,
                            action, ren_from, ren_to, add_pos,
                            where, dst, skip, upd_date, keep_struct,
-                           journal, stat, lock):
+                           journal, stat, lock,
+                           normalize=False, norm_want=None):
         q = self.log_queue
         src_file = os.path.join(src_folder, fname)
         base, ext = os.path.splitext(fname)
-        new_base = self._build_new_base(base, ren_from, ren_to, add_pos)
-        new_name = new_base + ext
+        norm_error = None
+        if normalize:
+            # Нормализация номера: _1 -> _01, _001 -> _01, вариант (_02_2) сохраняется.
+            folder_name = os.path.basename(os.path.normpath(src_folder))
+            new_name = normalize_filename(fname, folder_name, norm_want)
+            if new_name is None:
+                norm_error = f"номер не разобран как «{folder_name}_<номер>»"
+                new_base = base
+            else:
+                new_base = os.path.splitext(new_name)[0]
+        else:
+            new_base = self._build_new_base(base, ren_from, ren_to, add_pos)
+            new_name = new_base + ext
 
         def inc(key, delta=1):
             if lock:
@@ -2595,8 +3515,11 @@ class App:
 
         try:
             if action == 'delete':
-                if HAS_TRASH: send2trash(src_file)
-                else: os.remove(src_file)
+                if not HAS_SEND2TRASH:
+                    inc('errors')
+                    q.put(("edit", f"[!] Удаление файла отменено (нет send2trash): {fname}"))
+                    return
+                send2trash(src_file)
                 inc('deleted')
                 if lock:
                     with lock: journal['deleted'].append({'path': src_file})
@@ -2604,8 +3527,29 @@ class App:
                     journal['deleted'].append({'path': src_file})
                 q.put(("edit", f"[x] Удалён файл: {fname}"))
                 return
+
+            if norm_error is not None:
+                inc('skipped_no_number')
+                q.put(("edit", f"[~] Пропущен файл: {fname} — {norm_error}"))
+                return
+
             if where == "same":
+                if upd_date and new_name == fname:
+                    try:
+                        now = datetime.datetime.now().timestamp()
+                        os.utime(src_file, (now, now))
+                        inc('files_ok')
+                        q.put(("edit", f"[~] Обновлена дата: {fname}"))
+                    except Exception as e:
+                        inc('errors')
+                        q.put(("edit", f"[!] ОШИБКА обновления даты {fname}: {e}"))
+                    return
+
                 if new_name == fname:
+                    if normalize:
+                        inc('skipped_same')
+                        q.put(("edit", f"[~] Пропущен файл: {fname} — номер уже в правильном формате"))
+                        return
                     reason = self._rename_reason(base, ren_from, ren_to)
                     if reason == 'no_match':
                         inc('skipped_no_match')
@@ -2614,8 +3558,11 @@ class App:
                         inc('skipped_same')
                         q.put(("edit", f"[~] Пропущен файл: {fname} — имя не изменилось"))
                     return
+
                 target_file = os.path.join(src_folder, new_name)
-                if os.path.exists(target_file) and skip:
+                # При нормализации занятое имя — всегда пропуск (не перезаписываем чужой файл),
+                # даже если галочка «Пропускать существующие» снята.
+                if os.path.exists(target_file) and (skip or normalize):
                     inc('skipped_exists')
                     q.put(("edit", f"[~] Пропущен файл: {fname} — «{new_name}» уже существует"))
                     return
@@ -2636,7 +3583,7 @@ class App:
                 else:
                     target_file = os.path.join(dst, new_name)
                 os.makedirs(os.path.dirname(target_file), exist_ok=True)
-                if os.path.exists(target_file) and skip:
+                if os.path.exists(target_file) and (skip or normalize):
                     inc('skipped_exists')
                     q.put(("edit", f"[~] Пропущен файл: {fname} — «{target_file}» уже существует"))
                     return
@@ -2674,6 +3621,9 @@ class App:
                f"  • Файлов: {n_files}\n  • Папок: {n_folders}\n")
         if n_deleted > 0:
             txt += f"  • Удалённых: {n_deleted} (откат НЕВОЗМОЖЕН — восстановите из Корзины)\n"
+        if not HAS_SEND2TRASH:
+            txt += ("\n⚠ send2trash не найден: созданные операцией копии удалены НЕ будут —\n"
+                    "   их нужно будет убрать вручную.\n")
         txt += "\nПродолжить?"
         if not messagebox.askyesno("Откат операции", txt): return
         self.is_processing = True
@@ -2698,8 +3648,11 @@ class App:
                     shutil.move(dst, src); ok += 1
                     q.put(("edit", f"[↶] Возвращён файл: {dst} → {src}"))
                 elif os.path.exists(dst) and os.path.exists(src):
-                    if HAS_TRASH: send2trash(dst)
-                    else: os.remove(dst)
+                    if not HAS_SEND2TRASH:
+                        err += 1
+                        q.put(("edit", f"[!] Копия не удалена (нет send2trash): {dst}"))
+                        continue
+                    send2trash(dst)
                     ok += 1
                     q.put(("edit", f"[↶] Удалена копия файла: {dst}"))
                 else:
@@ -2716,8 +3669,11 @@ class App:
                     shutil.move(dst, src); ok += 1
                     q.put(("edit", f"[↶] Возвращена папка: {dst} → {src}"))
                 elif os.path.exists(dst) and os.path.exists(src):
-                    if HAS_TRASH: send2trash(dst)
-                    else: shutil.rmtree(dst)
+                    if not HAS_SEND2TRASH:
+                        err += 1
+                        q.put(("edit", f"[!] Копия не удалена (нет send2trash): {dst}"))
+                        continue
+                    send2trash(dst)
                     ok += 1
                     q.put(("edit", f"[↶] Удалена копия папки: {dst}"))
                 else:
@@ -2731,6 +3687,8 @@ class App:
             q.put(("edit", f"[i] Удалённых файлов/папок: {n_deleted}. Восстановите из Корзины Windows вручную."))
         try:
             if ok > 0:
+                # JOURNAL_FILE — служебный файл самой программы (не данные пользователя),
+                # поэтому удаляется напрямую, без Корзины.
                 os.remove(JOURNAL_FILE)
                 q.put(("edit", "[✓] Журнал очищен."))
         except Exception as e:
@@ -2743,6 +3701,10 @@ class App:
 
 
 if __name__ == "__main__":
+    # Проверка библиотек — ДО создания главного окна. Если чего-то не хватает,
+    # пользователь увидит кастомное окно со списком пакетов и кнопкой «ОК»
+    # (в .exe консоли нет, поэтому голый ImportError выглядел бы как молчание).
+    ensure_dependencies()
     root = tk.Tk()
     app = App(root)
     root.mainloop()

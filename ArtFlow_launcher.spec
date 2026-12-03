@@ -1,0 +1,57 @@
+# -*- mode: python ; coding: utf-8 -*-
+#
+# PyInstaller spec для ArtFlow_launcher (установщик зависимостей).
+# Сборка:  pyinstaller --noconfirm --clean --distpath OUT "ArtFlow_launcher.spec"
+#
+# Лончер — оконное приложение (console=False): .pyw и в исходниках
+# запускается без консоли. Список зависимостей он читает из
+# ArtFlow_Manager.py через ast, поэтому приложение внутрь не упаковывается:
+# .exe лончера остаётся маленьким и не тянет за собой openpyxl / docx.
+#
+# Рядом с ArtFlow_launcher.exe кладут ArtFlow Manager.exe (или исходник
+# ArtFlow_Manager.py) — лончер ищет их в своей папке и в родительской.
+# Если файлов нет, используется встроенный FALLBACK_PACKAGES.
+import os
+
+# Точка входа: путь считается от папки самого spec-файла.
+SCRIPT = os.path.join(SPECPATH, 'ArtFlow_launcher.pyw')
+
+# tkinter импортируется внутри LauncherWindow.__init__ (ленивая загрузка),
+# поэтому его надёжнее указать явно.
+hiddenimports = ['tkinter']
+
+a = Analysis(
+    [SCRIPT],
+    pathex=[SPECPATH],
+    binaries=[],
+    datas=[],
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name='ArtFlow_launcher',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)

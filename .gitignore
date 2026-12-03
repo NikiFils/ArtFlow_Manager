@@ -12,10 +12,14 @@ venv/
 .venv_build/
 ENV/
 
-# PyInstaller
+# PyInstaller (кэш сборки; spec-файлы проекта остаются в репозитории)
 build/
 dist/
 *.spec
+!ArtFlow*.spec
+
+# Готовые .exe (собираются локально, в git не попадают)
+OUT/
 
 # Файлы, создаваемые программой
 settings.json
