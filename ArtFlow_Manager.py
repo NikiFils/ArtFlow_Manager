@@ -2886,7 +2886,11 @@ class App:
                 else:
                     diff = cmp_a - main_a
                     if diff: in_result = True; arts_here = sorted(diff); missing.append((rel_path, arts_here))
-            if in_result:
+            # Корневая папка (rel_path == "") — это сам выбранный путь, а не папка
+            # внутри него. В таблицу редактора она попадает только тогда, когда в ней
+            # реально есть совпадения: иначе в отчёте появлялась лишняя строка «.»
+            # с нулём файлов (в логе «6 папок», а записей — 7).
+            if in_result and not (rel_path == "" and not arts_here):
                 results.append({'article': arts_here[0] if arts_here else os.path.basename(abs_path),
                                 'folder_abs': abs_path,
                                 'folder_rel': rel_path if rel_path else ".",

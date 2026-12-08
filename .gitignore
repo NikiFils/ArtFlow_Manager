@@ -25,6 +25,9 @@ OUT/
 settings.json
 last_operation.json
 *.log
+.artflow_skip_install.json
+*.rar
+*.tmp
 
 # IDE
 .vscode/
