@@ -3078,6 +3078,14 @@ class App:
                     f"Продолжить?"):
                     return None, "CANCEL"
             if ts is not None:
+                # Фильтр «до» должен включать весь указанный день. parse_date()
+                # возвращает 00:00:00 этой даты, а сравнение идёт через «>»,
+                # поэтому файлы, изменённые в этот день после полуночи, раньше
+                # отсекались. Берём последнюю секунду того же дня.
+                if key.endswith('_to'):
+                    day = datetime.datetime.fromtimestamp(ts)
+                    ts = day.replace(hour=23, minute=59, second=59,
+                                     microsecond=999999).timestamp()
                 f[key] = ts
         return f, None
 
@@ -3246,6 +3254,30 @@ class App:
             txt = "\n".join(warnings) + "\n\nПродолжить?"
             if not messagebox.askyesno("Подтверждение", txt): return
 
+        # Все tkinter-переменные снимаются ЗДЕСЬ, в главном потоке: Tkinter не
+        # потокобезопасен, а раньше _editor_worker читал их из фонового потока
+        # (риск `RuntimeError: main thread is not in main loop` и зависаний).
+        params = {
+            'work_folders': self.work_folders.get(),
+            'folder_action': folder_action,
+            'folder_ren_from': folder_ren_from,
+            'folder_ren_to': folder_ren_to,
+            'folder_add_pos': folder_add_pos,
+            'work_files': self.work_files.get(),
+            'file_action': file_action,
+            'file_ren_from': file_ren_from,
+            'file_ren_to': file_ren_to,
+            'file_add_pos': file_add_pos,
+            'file_filter_mode': file_filter_mode,
+            'where': where,
+            'dst': dst,
+            'skip': self.editor_skip_existing.get(),
+            'upd_date': upd_date,
+            'keep_struct': self.editor_keep_structure.get(),
+            'src_label': ('отмеченное в скане' if self.editor_source.get() == 'scan'
+                          else self.editor_manual_path.get()),
+        }
+
         self.is_processing = True
         self.stop_requested = False
         self.btn_scan.config(state=tk.DISABLED)
@@ -3259,40 +3291,41 @@ class App:
         self.progress.config(mode='determinate', value=0, maximum=100)
         self.lbl_progress.config(text="Подготовка...")
         threading.Thread(target=self._editor_worker,
-                         args=(source_items, filters, file_normalize, file_norm_want),
+                         args=(source_items, filters, params, file_normalize, file_norm_want),
                          daemon=True).start()
 
-    def _editor_worker(self, source_items, filters, normalize=False, norm_want=None):
+    def _editor_worker(self, source_items, filters, params, normalize=False, norm_want=None):
         t0 = datetime.datetime.now()
         stat = {'files_ok': 0, 'folders_ok': 0, 'errors': 0, 'deleted': 0,
                 'not_renamed': 0, 'skipped_no_match': 0, 'skipped_no_number': 0,
                 'skipped_exists': 0, 'skipped_same': 0}
         q = self.log_queue
 
-        work_folders = self.work_folders.get()
-        folder_action = self.folder_action.get()
-        folder_ren_from = self.folder_replace_from.get()
-        folder_ren_to = self.folder_replace_to.get()
-        folder_add_pos = self.folder_add_position.get()
+        # Значения tkinter-переменных уже сняты в start_editor() (главный поток).
+        work_folders = params['work_folders']
+        folder_action = params['folder_action']
+        folder_ren_from = params['folder_ren_from']
+        folder_ren_to = params['folder_ren_to']
+        folder_add_pos = params['folder_add_pos']
 
-        work_files = self.work_files.get()
-        file_action = self.file_action.get()
-        file_ren_from = self.file_replace_from.get()
-        file_ren_to = self.file_replace_to.get()
-        file_add_pos = self.file_add_position.get()
-        file_filter_mode = self.file_filter_mode.get()
+        work_files = params['work_files']
+        file_action = params['file_action']
+        file_ren_from = params['file_ren_from']
+        file_ren_to = params['file_ren_to']
+        file_add_pos = params['file_add_pos']
+        file_filter_mode = params['file_filter_mode']
 
-        where = self.editor_where.get()
-        dst = self.editor_dest_path.get().strip().strip('"').strip("'")
-        skip = self.editor_skip_existing.get()
-        upd_date = self.editor_update_date.get()
-        keep_struct = self.editor_keep_structure.get()
+        where = params['where']
+        dst = params['dst']
+        skip = params['skip']
+        upd_date = params['upd_date']
+        keep_struct = params['keep_struct']
+        src_label = params['src_label']
 
         journal = {'timestamp': t0.strftime('%Y-%m-%d %H:%M:%S'),
                    'action': 'mixed', 'files': [], 'folders': [], 'deleted': []}
 
         q.put(("edit", f"=== РЕДАКТОР: {t0.strftime('%Y-%m-%d %H:%M:%S')} ==="))
-        src_label = 'отмеченное в скане' if self.editor_source.get() == 'scan' else self.editor_manual_path.get()
         q.put(("edit", f"Источник: {src_label}"))
         q.put(("edit", f"Куда: {'в другую папку ' + dst if where == 'other' else 'в ту же папку'}"))
         if work_folders: q.put(("edit", f"Папки: {folder_action}"))
@@ -3389,8 +3422,16 @@ class App:
                 ex.shutdown(wait=False)
 
         dur = datetime.datetime.now() - t0
-        n_ok = len(journal['files']) + len(journal['folders'])
+        # Удалённые файлы/папки лежат в journal['deleted'], а не в files/folders.
+        # Раньше они не учитывались в n_ok, поэтому операция «только удаление»
+        # вообще не попадала в журнал (и откат не знал, что было удалено).
+        n_files_j = len(journal['files'])
+        n_folders_j = len(journal['folders'])
+        n_deleted_j = len(journal['deleted'])
+        n_ok = n_files_j + n_folders_j + n_deleted_j
         if n_ok > 0:
+            if n_deleted_j and not (n_files_j or n_folders_j):
+                journal['action'] = 'delete'
             save_journal(journal)
 
         q.put(("edit", ""))
@@ -3475,7 +3516,12 @@ class App:
                 journal['folders'].append({'from': src_folder, 'to': new_path})
                 q.put(("edit", f"[+] Папка: {base} → {new_name}"))
             else:
-                target = os.path.join(dst, rel_folder) if rel_folder not in ("", ".") else os.path.join(dst, base)
+                # «В другую папку»: структура повторяется в dst, но последний
+                # компонент пути — это НОВОЕ имя папки. Раньше здесь брался
+                # rel_folder целиком и переименование при копировании/переносе
+                # терялось (папка ложилась в dst под старым именем).
+                parent_rel = os.path.dirname(rel_folder) if rel_folder not in ("", ".") else ""
+                target = os.path.join(dst, parent_rel, new_name)
                 if os.path.exists(target) and skip:
                     stat['skipped_exists'] += 1
                     q.put(("edit", f"[~] Пропущена папка: {base} — «{target}» уже существует"))
@@ -3485,7 +3531,10 @@ class App:
                 stat['folders_ok'] += 1
                 if new_name == base: stat['not_renamed'] += 1
                 journal['folders'].append({'from': src_folder, 'to': target})
-                q.put(("edit", f"[+] Папка: {base} → {target}"))
+                if new_name == base:
+                    q.put(("edit", f"[+] Папка: {base} → {target}"))
+                else:
+                    q.put(("edit", f"[+] Папка: {base} → {new_name}  ({target})"))
         except Exception as e:
             stat['errors'] += 1
             q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
