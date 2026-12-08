@@ -1039,6 +1039,13 @@ ArtFlow Manager — краткое руководство
 При обработке СНАЧАЛА применяются действия к файлам внутри,
 ЗАТЕМ — к самим папкам.
 
+  Если включены И «Папки», И «Файлы» (файлы не удаляются),
+  файлы раскладывает шаг «Файлы», а шаг «Папки» только
+  создаёт папку (и подпапки, если включено «Сохранять
+  структуру подпапок»). Файлы верхнего уровня повторно
+  НЕ копируются — иначе содержимое попадало бы в целевую
+  папку дважды.
+
 ═══════════════════════════════════════════════════════════
 
 ОТКАТ ОПЕРАЦИИ
@@ -3353,9 +3360,10 @@ class App:
         done = 0
         interrupted = False
         lock = threading.Lock()
-        # Целевые папки, созданные шагом «Файлы» в этом прогоне: шаг «Папки»
-        # должен не пропускать их как «уже существует», а сливать содержимое.
-        created_dirs = set()
+        # Файлы обрабатываются отдельным шагом (действие не «удалить»), поэтому
+        # шаг «Папки» создаёт только дерево директорий: иначе содержимое папки
+        # копировалось бы в целевую папку дважды — пофайлово и целиком.
+        structure_only = bool(work_files and file_action != 'delete')
 
         use_pool = (self.general_settings.get('use_thread_pool', False)
                     and work_files and file_action in ('copy', 'move')
@@ -3389,8 +3397,6 @@ class App:
                         rel_folder, os.path.basename(src_folder),
                         folder_ren_from, folder_ren_to, folder_add_pos)
                     if folders_renamed else rel_folder)
-                file_dst_dir = ""
-
                 if work_files and not (work_folders and folder_action == 'delete'):
                     file_names = list(rec.get('files', []))
                     filtered = []
@@ -3401,14 +3407,6 @@ class App:
                             continue
                         filtered.append(fname)
                     if filtered:
-                        # Куда лягут файлы этой папки. Запоминаем, была ли целевая
-                        # папка на диске ДО операции: если её создала именно эта
-                        # операция, шаг «Папки» потом сольёт в неё содержимое.
-                        dir_preexisted = True
-                        if where == 'other' and keep_struct:
-                            file_dst_dir = os.path.normpath(os.path.join(
-                                dst, file_rel_folder if file_rel_folder not in ("", ".") else ""))
-                            dir_preexisted = os.path.isdir(file_dst_dir)
                         if use_pool and len(filtered) > 1:
                             futs = [ex.submit(self._process_file_item,
                                               src_folder, file_rel_folder, fn,
@@ -3434,14 +3432,11 @@ class App:
                                 done += 1
                                 if done % 10 == 0 or done == total_ops:
                                     q.put(("PROGRESS", (done, total_ops)))
-                        if file_dst_dir and not dir_preexisted and os.path.isdir(file_dst_dir):
-                            created_dirs.add(file_dst_dir)
-
                 if work_folders and not interrupted:
                     self._process_folder_item(rec, folder_action, folder_ren_from, folder_ren_to, folder_add_pos,
                                               where, dst, skip, journal, stat, q,
-                                              merge_into_existing=bool(file_dst_dir)
-                                              and file_dst_dir in created_dirs)
+                                              structure_only=structure_only,
+                                              keep_struct=keep_struct)
                     done += 1
                     if done % 10 == 0 or done == total_ops:
                         q.put(("PROGRESS", (done, total_ops)))
@@ -3524,7 +3519,7 @@ class App:
 
     def _process_folder_item(self, rec, action, ren_from, ren_to, add_pos,
                              where, dst, skip, journal, stat, q,
-                             merge_into_existing=False):
+                             structure_only=False, keep_struct=True):
         src_folder = rec['folder_abs']
         rel_folder = rec['folder_rel']
         base = os.path.basename(src_folder)
@@ -3569,18 +3564,34 @@ class App:
                 # папки — иначе файлы уезжают в dst/<старое имя>, а папка в dst/<новое>.
                 target = os.path.join(dst, self._folder_target_rel(
                     rel_folder, base, ren_from, ren_to, add_pos))
-                if os.path.exists(target) and skip and not merge_into_existing:
+                if structure_only:
+                    # «Папки» и «Файлы» включены одновременно: файлы уже
+                    # разложены шагом «Файлы», поэтому здесь создаётся ТОЛЬКО
+                    # дерево директорий. Раньше папка копировалась целиком и
+                    # содержимое попадало в dst дважды — пофайлово (с новыми
+                    # именами) и рекурсивно (со старыми).
+                    nested = self._create_folder_structure(src_folder, target,
+                                                           keep_struct, action)
+                    if nested:
+                        verb = 'перенесено' if action == 'move' else 'скопировано'
+                        q.put(("edit", f"[i] Подпапки {base}: {verb} файлов — {nested}"))
+                    if action == 'move':
+                        # Как и shutil.move(): при переносе исходная папка должна
+                        # исчезнуть. Убираются только опустевшие каталоги.
+                        self._remove_empty_dirs(src_folder)
+                    stat['folders_ok'] += 1
+                    if new_name == base: stat['not_renamed'] += 1
+                    journal['folders'].append({'from': src_folder, 'to': target})
+                    if new_name == base:
+                        q.put(("edit", f"[+] Создана структура папки: {base} → {target}"))
+                    else:
+                        q.put(("edit", f"[+] Создана структура папки: {base} → {new_name}  ({target})"))
+                    return
+                if os.path.exists(target) and skip:
                     stat['skipped_exists'] += 1
                     q.put(("edit", f"[~] Пропущена папка: {base} — «{target}» уже существует"))
                     return
-                if merge_into_existing and os.path.isdir(target):
-                    # Папку уже создала операция с файлами этого же прогона
-                    # («Папки» + «Файлы» + «Сохранять структуру подпапок»):
-                    # shutil.move() вложил бы исходную папку внутрь целевой
-                    # (dst/<новое имя>/<старое имя>), поэтому сливаем содержимое.
-                    self._merge_folder_into(src_folder, target, action)
-                    q.put(("edit", f"[i] Папка уже создана файлами — содержимое объединено: {base}"))
-                elif action == 'move': shutil.move(src_folder, target)
+                if action == 'move': shutil.move(src_folder, target)
                 else: shutil.copytree(src_folder, target, dirs_exist_ok=True)
                 stat['folders_ok'] += 1
                 if new_name == base: stat['not_renamed'] += 1
@@ -3593,31 +3604,48 @@ class App:
             stat['errors'] += 1
             q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
 
-    def _merge_folder_into(self, src_folder, target, action):
-        """Слить содержимое src_folder в УЖЕ СУЩЕСТВУЮЩУЮ папку target.
+    def _create_folder_structure(self, src_folder, target, keep_struct=True,
+                                 action='copy'):
+        """Создать в target дерево каталогов исходной папки — БЕЗ файлов верхнего уровня.
 
-        Нужно, когда «Папки» и «Файлы» включены одновременно: файлы первыми
-        создают целевую папку (с новым именем), поэтому shutil.move(src, target)
-        положил бы исходную папку внутрь целевой. Копирование/перенос идёт по
-        элементам: одноимённые файлы перезаписываются (как у
-        shutil.copytree(dirs_exist_ok=True)), деревья сливаются.
+        Режим «только структура» (когда «Папки» и «Файлы» включены одновременно):
+        файлы верхнего уровня уже разложены шагом «Файлы», поэтому повторно они
+        не копируются — именно это и давало дубли в целевой папке.
+
+        Если включено «Сохранять структуру подпапок», дерево подпапок повторяется
+        вместе с их файлами: шаг «Файлы» их не видит (rec['files'] содержит файлы
+        только текущего уровня), и без этого они бы просто потерялись.
+
+        Возвращает число обработанных файлов из подпапок.
         """
-        for name in os.listdir(src_folder):
-            s_item = os.path.join(src_folder, name)
-            t_item = os.path.join(target, name)
-            if os.path.isdir(s_item) and not os.path.islink(s_item):
-                if os.path.isdir(t_item):
-                    self._merge_folder_into(s_item, t_item, action)
-                    continue
-                if action == 'move': shutil.move(s_item, t_item)
-                else: shutil.copytree(s_item, t_item, dirs_exist_ok=True)
-            elif action == 'move':
-                shutil.move(s_item, t_item)
-            else:
-                shutil.copy(s_item, t_item)
-        if action == 'move':
-            # Исходная папка должна исчезнуть, как при обычном shutil.move().
-            try: os.rmdir(src_folder)
+        os.makedirs(target, exist_ok=True)
+        if not keep_struct:
+            return 0
+        nested = 0
+        for dirpath, _dirnames, filenames in os.walk(src_folder):
+            rel = os.path.relpath(dirpath, src_folder)
+            if rel in (".", ""):
+                continue          # файлы верхнего уровня копирует шаг «Файлы»
+            out_dir = os.path.join(target, rel)
+            os.makedirs(out_dir, exist_ok=True)
+            for fname in filenames:
+                s_file = os.path.join(dirpath, fname)
+                t_file = os.path.join(out_dir, fname)
+                if action == 'move': shutil.move(s_file, t_file)
+                else: shutil.copy2(s_file, t_file)
+                nested += 1
+        return nested
+
+    @staticmethod
+    def _remove_empty_dirs(folder):
+        """Удалить опустевшие каталоги в folder (снизу вверх), включая саму folder.
+
+        Нужно в режиме «только структура» при переносе: файлы уже уехали в
+        целевую папку, и пустые папки на старом месте оставаться не должны.
+        Каталоги, в которых остались файлы, не трогаются.
+        """
+        for dirpath, _dirnames, _files in os.walk(folder, topdown=False):
+            try: os.rmdir(dirpath)
             except OSError: pass
 
     def _process_file_item(self, src_folder, rel_folder, fname,
