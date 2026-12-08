@@ -3353,6 +3353,9 @@ class App:
         done = 0
         interrupted = False
         lock = threading.Lock()
+        # Целевые папки, созданные шагом «Файлы» в этом прогоне: шаг «Папки»
+        # должен не пропускать их как «уже существует», а сливать содержимое.
+        created_dirs = set()
 
         use_pool = (self.general_settings.get('use_thread_pool', False)
                     and work_files and file_action in ('copy', 'move')
@@ -3375,6 +3378,19 @@ class App:
                 src_folder = rec['folder_abs']
                 rel_folder = rec['folder_rel']
 
+                # «В другую папку» + «Папки» вместе с «Файлами»: файлы должны
+                # лечь в ту же папку, которую создаёт шаг «Папки», то есть с
+                # НОВЫМ именем. Раньше путь файлов строился по rel_folder и они
+                # попадали в dst/<старое имя>, а папка — в dst/<новое имя>.
+                # Если папка не переименовывается, file_rel_folder == rel_folder.
+                folders_renamed = bool(work_folders and folder_action
+                                       and folder_action != 'delete' and where == 'other')
+                file_rel_folder = (self._folder_target_rel(
+                        rel_folder, os.path.basename(src_folder),
+                        folder_ren_from, folder_ren_to, folder_add_pos)
+                    if folders_renamed else rel_folder)
+                file_dst_dir = ""
+
                 if work_files and not (work_folders and folder_action == 'delete'):
                     file_names = list(rec.get('files', []))
                     filtered = []
@@ -3385,9 +3401,17 @@ class App:
                             continue
                         filtered.append(fname)
                     if filtered:
+                        # Куда лягут файлы этой папки. Запоминаем, была ли целевая
+                        # папка на диске ДО операции: если её создала именно эта
+                        # операция, шаг «Папки» потом сольёт в неё содержимое.
+                        dir_preexisted = True
+                        if where == 'other' and keep_struct:
+                            file_dst_dir = os.path.normpath(os.path.join(
+                                dst, file_rel_folder if file_rel_folder not in ("", ".") else ""))
+                            dir_preexisted = os.path.isdir(file_dst_dir)
                         if use_pool and len(filtered) > 1:
                             futs = [ex.submit(self._process_file_item,
-                                              src_folder, rel_folder, fn,
+                                              src_folder, file_rel_folder, fn,
                                               file_action, file_ren_from, file_ren_to, file_add_pos,
                                               where, dst, skip, upd_date, keep_struct,
                                               journal, stat, lock,
@@ -3402,7 +3426,7 @@ class App:
                             for fname in filtered:
                                 if self.stop_requested:
                                     interrupted = True; break
-                                self._process_file_item(src_folder, rel_folder, fname,
+                                self._process_file_item(src_folder, file_rel_folder, fname,
                                                         file_action, file_ren_from, file_ren_to, file_add_pos,
                                                         where, dst, skip, upd_date, keep_struct,
                                                         journal, stat, None,
@@ -3410,10 +3434,14 @@ class App:
                                 done += 1
                                 if done % 10 == 0 or done == total_ops:
                                     q.put(("PROGRESS", (done, total_ops)))
+                        if file_dst_dir and not dir_preexisted and os.path.isdir(file_dst_dir):
+                            created_dirs.add(file_dst_dir)
 
                 if work_folders and not interrupted:
                     self._process_folder_item(rec, folder_action, folder_ren_from, folder_ren_to, folder_add_pos,
-                                              where, dst, skip, journal, stat, q)
+                                              where, dst, skip, journal, stat, q,
+                                              merge_into_existing=bool(file_dst_dir)
+                                              and file_dst_dir in created_dirs)
                     done += 1
                     if done % 10 == 0 or done == total_ops:
                         q.put(("PROGRESS", (done, total_ops)))
@@ -3478,8 +3506,25 @@ class App:
         if not ren_from and not ren_to: return 'same'
         return None
 
+    @staticmethod
+    def _rel_parent(rel_folder):
+        """Родительская часть относительного пути папки ('' для корня скана)."""
+        return os.path.dirname(rel_folder) if rel_folder not in ("", ".") else ""
+
+    def _folder_target_rel(self, rel_folder, base, ren_from, ren_to, add_pos):
+        """Относительный путь папки внутри dst — ровно так, как её кладёт
+        _process_folder_item(): родитель сохраняется, последний компонент —
+        НОВОЕ имя (или прежнее, если переименования нет).
+
+        Один и тот же расчёт используется и для самой папки, и для файлов из неё:
+        иначе файлы уезжают в dst/<старое имя>, а папка — в dst/<новое имя>.
+        """
+        new_name = self._build_new_base(base, ren_from, ren_to, add_pos)
+        return os.path.join(self._rel_parent(rel_folder), new_name)
+
     def _process_folder_item(self, rec, action, ren_from, ren_to, add_pos,
-                             where, dst, skip, journal, stat, q):
+                             where, dst, skip, journal, stat, q,
+                             merge_into_existing=False):
         src_folder = rec['folder_abs']
         rel_folder = rec['folder_rel']
         base = os.path.basename(src_folder)
@@ -3520,13 +3565,22 @@ class App:
                 # компонент пути — это НОВОЕ имя папки. Раньше здесь брался
                 # rel_folder целиком и переименование при копировании/переносе
                 # терялось (папка ложилась в dst под старым именем).
-                parent_rel = os.path.dirname(rel_folder) if rel_folder not in ("", ".") else ""
-                target = os.path.join(dst, parent_rel, new_name)
-                if os.path.exists(target) and skip:
+                # Тот же расчёт пути использует _editor_worker() для файлов этой
+                # папки — иначе файлы уезжают в dst/<старое имя>, а папка в dst/<новое>.
+                target = os.path.join(dst, self._folder_target_rel(
+                    rel_folder, base, ren_from, ren_to, add_pos))
+                if os.path.exists(target) and skip and not merge_into_existing:
                     stat['skipped_exists'] += 1
                     q.put(("edit", f"[~] Пропущена папка: {base} — «{target}» уже существует"))
                     return
-                if action == 'move': shutil.move(src_folder, target)
+                if merge_into_existing and os.path.isdir(target):
+                    # Папку уже создала операция с файлами этого же прогона
+                    # («Папки» + «Файлы» + «Сохранять структуру подпапок»):
+                    # shutil.move() вложил бы исходную папку внутрь целевой
+                    # (dst/<новое имя>/<старое имя>), поэтому сливаем содержимое.
+                    self._merge_folder_into(src_folder, target, action)
+                    q.put(("edit", f"[i] Папка уже создана файлами — содержимое объединено: {base}"))
+                elif action == 'move': shutil.move(src_folder, target)
                 else: shutil.copytree(src_folder, target, dirs_exist_ok=True)
                 stat['folders_ok'] += 1
                 if new_name == base: stat['not_renamed'] += 1
@@ -3538,6 +3592,33 @@ class App:
         except Exception as e:
             stat['errors'] += 1
             q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
+
+    def _merge_folder_into(self, src_folder, target, action):
+        """Слить содержимое src_folder в УЖЕ СУЩЕСТВУЮЩУЮ папку target.
+
+        Нужно, когда «Папки» и «Файлы» включены одновременно: файлы первыми
+        создают целевую папку (с новым именем), поэтому shutil.move(src, target)
+        положил бы исходную папку внутрь целевой. Копирование/перенос идёт по
+        элементам: одноимённые файлы перезаписываются (как у
+        shutil.copytree(dirs_exist_ok=True)), деревья сливаются.
+        """
+        for name in os.listdir(src_folder):
+            s_item = os.path.join(src_folder, name)
+            t_item = os.path.join(target, name)
+            if os.path.isdir(s_item) and not os.path.islink(s_item):
+                if os.path.isdir(t_item):
+                    self._merge_folder_into(s_item, t_item, action)
+                    continue
+                if action == 'move': shutil.move(s_item, t_item)
+                else: shutil.copytree(s_item, t_item, dirs_exist_ok=True)
+            elif action == 'move':
+                shutil.move(s_item, t_item)
+            else:
+                shutil.copy(s_item, t_item)
+        if action == 'move':
+            # Исходная папка должна исчезнуть, как при обычном shutil.move().
+            try: os.rmdir(src_folder)
+            except OSError: pass
 
     def _process_file_item(self, src_folder, rel_folder, fname,
                            action, ren_from, ren_to, add_pos,
