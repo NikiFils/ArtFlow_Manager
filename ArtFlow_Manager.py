@@ -61,6 +61,7 @@ import datetime
 import fnmatch
 import re
 import csv
+import time
 import importlib.util
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -755,6 +756,79 @@ def load_journal():
 
 
 # ============================================================
+#  ДАТЫ ФАЙЛОВ («Создан» / «Изменён»)
+# ============================================================
+# os.utime() на Windows меняет только «Доступ» и «Изменён», а дата создания
+# («Создан») остаётся прежней. А shutil.copy2() наоборот — переносит старый
+# «Изменён» на копию (дата создания при этом новая). Из-за этой пары
+# «Создан» и «Изменён» у обработанных файлов расходились: одна дата сегодняшняя,
+# вторая — от исходного файла. Здесь даты ставятся одинаково и явно, через
+# Win32 SetFileTime (ctypes, без внешних пакетов); os.utime — запасной путь.
+_KERNEL32 = None
+_WINTYPES = None
+try:
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes as _wt
+        _KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        _KERNEL32.CreateFileW.restype = _wt.HANDLE
+        _KERNEL32.CreateFileW.argtypes = [
+            _wt.LPCWSTR, _wt.DWORD, _wt.DWORD, _wt.LPVOID,
+            _wt.DWORD, _wt.DWORD, _wt.HANDLE]
+        _KERNEL32.SetFileTime.argtypes = [_wt.HANDLE] + \
+            [ctypes.POINTER(_wt.FILETIME)] * 3
+        _KERNEL32.CloseHandle.argtypes = [_wt.HANDLE]
+        _WINTYPES = _wt
+except Exception:                              # не Windows / нет kernel32
+    _KERNEL32 = None
+    _WINTYPES = None
+
+_FILE_WRITE_ATTRIBUTES = 0x0100               # FILE_WRITE_ATTRIBUTES
+_FILE_SHARE_ALL = 0x00000007                  # READ | WRITE | DELETE
+_OPEN_EXISTING = 3                            # OPEN_EXISTING
+_INVALID_HANDLE = (1 << 64) - 1
+
+
+def _filetime_from_timestamp(ts):
+    """Unix-время (сек) → FILETIME (100-нс интервалы с 1601-01-01)."""
+    v = int(round((ts + 11644473600) * 10 ** 7))
+    return _WINTYPES.FILETIME(v & 0xFFFFFFFF, v >> 32)
+
+
+def _win_set_file_times(path, ts):
+    """«Создан», «Изменён» и «Доступ» = ts через Win32. True при успехе."""
+    if _KERNEL32 is None:
+        return False
+    try:
+        import ctypes
+        ft = _filetime_from_timestamp(ts)
+        h = _KERNEL32.CreateFileW(str(path), _FILE_WRITE_ATTRIBUTES,
+                                  _FILE_SHARE_ALL, None, _OPEN_EXISTING, 0, None)
+        if h in (None, 0, -1, _INVALID_HANDLE):
+            return False
+        try:
+            return bool(_KERNEL32.SetFileTime(h, ctypes.byref(ft),
+                                              ctypes.byref(ft), ctypes.byref(ft)))
+        finally:
+            _KERNEL32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def set_file_times_now(path):
+    """Проставить файлу «Создан», «Изменён» и «Доступ» = сейчас.
+
+    Основной путь — Win32 SetFileTime: он меняет все три времени, включая дату
+    создания. Если Win32 недоступен, остаётся os.utime — тогда обновятся
+    «Изменён» и «Доступ», а «Создан» Windows не даёт изменить.
+    """
+    ts = time.time()
+    if _win_set_file_times(path, ts):
+        return
+    os.utime(path, (ts, ts))
+
+
+# ============================================================
 #  ЗАГРУЗКА СПИСКОВ
 # ============================================================
 def load_list_from_txt(path):
@@ -1000,8 +1074,9 @@ ArtFlow Manager — краткое руководство
   Пропускать существующие — не перезаписывать файлы и
     папки, которые уже есть в целевой папке.
   Обновлять дату файлов — после операции проставить файлам
-    текущую дату. Если имя не меняется и выбрано «В ту же
-    папку» — просто обновит дату файлов на месте.
+    текущие «Создан» и «Изменён» (и при копировании папок —
+    файлам внутри подпапок). Если имя не меняется и выбрано
+    «В ту же папку» — просто обновит дату файлов на месте.
   Сохранять структуру подпапок — при копировании файлов
     в другую папку сохранять вложенность.
 
@@ -2147,7 +2222,7 @@ class App:
                                        variable=self.editor_update_date,
                                        command=self.update_editor_state)
         self.chk_date.pack(side=tk.LEFT, padx=(0, 15))
-        self._tt(self.chk_date, "Обновить дату файлов до текущей.\nЕсли имя не указано — только обновление даты.")
+        self._tt(self.chk_date, "Обновить дату файлов до текущей:\nи «Создан», и «Изменён».\nЕсли имя не указано — только обновление даты.")
         self.chk_struct = tk.Checkbutton(row_opt, text="Сохранять структуру подпапок",
                                          variable=self.editor_keep_structure)
         self.chk_struct.pack(side=tk.LEFT)
@@ -3436,7 +3511,8 @@ class App:
                     self._process_folder_item(rec, folder_action, folder_ren_from, folder_ren_to, folder_add_pos,
                                               where, dst, skip, journal, stat, q,
                                               structure_only=structure_only,
-                                              keep_struct=keep_struct)
+                                              keep_struct=keep_struct,
+                                              upd_date=upd_date)
                     done += 1
                     if done % 10 == 0 or done == total_ops:
                         q.put(("PROGRESS", (done, total_ops)))
@@ -3519,11 +3595,15 @@ class App:
 
     def _process_folder_item(self, rec, action, ren_from, ren_to, add_pos,
                              where, dst, skip, journal, stat, q,
-                             structure_only=False, keep_struct=True):
+                             structure_only=False, keep_struct=True, upd_date=False):
         src_folder = rec['folder_abs']
         rel_folder = rec['folder_rel']
         base = os.path.basename(src_folder)
         new_name = self._build_new_base(base, ren_from, ren_to, add_pos)
+        # Список файлов дерева снимается ДО операции: при включённом «Обновлять
+        # дату файлов» текущая дата ставится ровно скопированным файлам, а не
+        # всем, что уже лежит в целевой папке.
+        tree_files = self._tree_files(src_folder) if upd_date else []
         try:
             if action == 'delete':
                 if not HAS_SEND2TRASH:
@@ -3552,6 +3632,8 @@ class App:
                     return
                 if action == 'move': shutil.move(src_folder, new_path)
                 else: shutil.copytree(src_folder, new_path)
+                if upd_date:
+                    self._apply_tree_times_now(new_path, tree_files)
                 stat['folders_ok'] += 1
                 journal['folders'].append({'from': src_folder, 'to': new_path})
                 q.put(("edit", f"[+] Папка: {base} → {new_name}"))
@@ -3571,7 +3653,8 @@ class App:
                     # содержимое попадало в dst дважды — пофайлово (с новыми
                     # именами) и рекурсивно (со старыми).
                     nested = self._create_folder_structure(src_folder, target,
-                                                           keep_struct, action)
+                                                           keep_struct, action,
+                                                           upd_date)
                     if nested:
                         verb = 'перенесено' if action == 'move' else 'скопировано'
                         q.put(("edit", f"[i] Подпапки {base}: {verb} файлов — {nested}"))
@@ -3593,6 +3676,8 @@ class App:
                     return
                 if action == 'move': shutil.move(src_folder, target)
                 else: shutil.copytree(src_folder, target, dirs_exist_ok=True)
+                if upd_date:
+                    self._apply_tree_times_now(target, tree_files)
                 stat['folders_ok'] += 1
                 if new_name == base: stat['not_renamed'] += 1
                 journal['folders'].append({'from': src_folder, 'to': target})
@@ -3605,7 +3690,7 @@ class App:
             q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
 
     def _create_folder_structure(self, src_folder, target, keep_struct=True,
-                                 action='copy'):
+                                 action='copy', upd_date=False):
         """Создать в target дерево каталогов исходной папки — БЕЗ файлов верхнего уровня.
 
         Режим «только структура» (когда «Папки» и «Файлы» включены одновременно):
@@ -3615,6 +3700,10 @@ class App:
         Если включено «Сохранять структуру подпапок», дерево подпапок повторяется
         вместе с их файлами: шаг «Файлы» их не видит (rec['files'] содержит файлы
         только текущего уровня), и без этого они бы просто потерялись.
+
+        Копирование: без «Обновлять дату» — shutil.copy2 (как раньше, дата
+        изменения источника сохраняется), с ней — shutil.copy и явная
+        простановка текущих дат (copy2 переносил старый «Изменён»).
 
         Возвращает число обработанных файлов из подпапок.
         """
@@ -3631,10 +3720,40 @@ class App:
             for fname in filenames:
                 s_file = os.path.join(dirpath, fname)
                 t_file = os.path.join(out_dir, fname)
-                if action == 'move': shutil.move(s_file, t_file)
-                else: shutil.copy2(s_file, t_file)
+                if action == 'move':
+                    shutil.move(s_file, t_file)
+                elif upd_date:
+                    shutil.copy(s_file, t_file)     # метаданные не нужны
+                else:
+                    shutil.copy2(s_file, t_file)
+                if upd_date:
+                    try: set_file_times_now(t_file)
+                    except Exception: pass
                 nested += 1
         return nested
+
+    @staticmethod
+    def _tree_files(folder):
+        """Относительные пути всех файлов папки (для повторной простановки дат)."""
+        rels = []
+        for dirpath, _dirnames, filenames in os.walk(folder):
+            for fname in filenames:
+                rels.append(os.path.relpath(os.path.join(dirpath, fname), folder))
+        return rels
+
+    @staticmethod
+    def _apply_tree_times_now(folder, rel_files):
+        """Проставить текущие «Создан»/«Изменён» файлам, попавшим в folder.
+
+        Нужно после shutil.copytree и переноса между дисками: оба переносят
+        старую дату изменения на копию, поэтому «Изменён» оставался прежним,
+        а «Создан» был сегодняшним.
+        """
+        for rel in rel_files:
+            path = os.path.join(folder, rel)
+            if os.path.isfile(path):
+                try: set_file_times_now(path)
+                except Exception: pass
 
     @staticmethod
     def _remove_empty_dirs(folder):
@@ -3698,8 +3817,7 @@ class App:
             if where == "same":
                 if upd_date and new_name == fname:
                     try:
-                        now = datetime.datetime.now().timestamp()
-                        os.utime(src_file, (now, now))
+                        set_file_times_now(src_file)
                         inc('files_ok')
                         q.put(("edit", f"[~] Обновлена дата: {fname}"))
                     except Exception as e:
@@ -3731,8 +3849,8 @@ class App:
                 if action == 'move': shutil.move(src_file, target_file)
                 else: shutil.copy(src_file, target_file)
                 if upd_date:
-                    now = datetime.datetime.now().timestamp()
-                    os.utime(target_file, (now, now))
+                    # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
+                    set_file_times_now(target_file)
                 inc('files_ok')
                 if lock:
                     with lock: journal['files'].append({'from': src_file, 'to': target_file})
@@ -3752,8 +3870,8 @@ class App:
                 if action == 'move': shutil.move(src_file, target_file)
                 else: shutil.copy(src_file, target_file)
                 if upd_date:
-                    now = datetime.datetime.now().timestamp()
-                    os.utime(target_file, (now, now))
+                    # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
+                    set_file_times_now(target_file)
                 inc('files_ok')
                 if new_name == fname: inc('not_renamed')
                 if lock:
