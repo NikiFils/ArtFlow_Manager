@@ -453,12 +453,80 @@ EXT_CUSTOM = "Свои расширения..."
 
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.tiff', '.tif'}
 
+XLSX_ALL_SHEETS = 'ALL'
+
+# Выбор листов/колонок Excel при загрузке списка артикулов (settings.json ->
+# scan_settings.article_list_settings)
+DEFAULT_ARTICLE_LIST_SETTINGS = {
+    'file': '',             # последний загруженный .xlsx ('' — список не из Excel)
+    'all_sheets': True,     # читать все листы книги
+    'sheets': [],           # выбранные листы (когда all_sheets=False)
+    'same_columns': True,   # одна колонка на все листы
+    'column': 'A',          # общая колонка (буква Excel)
+    'columns': {},          # {имя листа: буква} — своя колонка на лист
+    'file_mtime': 0,        # время изменения файла на момент загрузки
+}
+
+
+def normalize_article_list_settings(als):
+    """Привести article_list_settings к полному виду (все ключи и типы)."""
+    out = dict(DEFAULT_ARTICLE_LIST_SETTINGS)
+    if isinstance(als, dict):
+        out.update(als)
+    out['file'] = str(out.get('file') or '')
+    out['all_sheets'] = bool(out.get('all_sheets', True))
+    sheets = out.get('sheets') or []
+    if isinstance(sheets, str):
+        sheets = [sheets]
+    out['sheets'] = [str(s) for s in sheets if s]
+    out['same_columns'] = bool(out.get('same_columns', True))
+    out['column'] = str(out.get('column') or 'A').strip().upper() or 'A'
+    cols = out.get('columns') or {}
+    if isinstance(cols, dict):
+        out['columns'] = {str(k): (str(v or 'A').strip().upper() or 'A')
+                          for k, v in cols.items()}
+    else:
+        out['columns'] = {}
+    try:
+        out['file_mtime'] = float(out.get('file_mtime') or 0)
+    except (TypeError, ValueError):
+        out['file_mtime'] = 0.0
+    return out
+
+
+def xlsx_selection_from_settings(als):
+    """article_list_settings -> аргументы (sheet_name, column) для load_list_from_xlsx."""
+    s = normalize_article_list_settings(als)
+    if s['all_sheets']:
+        sheet_arg = XLSX_ALL_SHEETS
+        if s['same_columns']:
+            column_arg = s['column']
+        else:
+            column_arg = dict(s['columns']) if s['columns'] else s['column']
+    else:
+        names = list(s['sheets'])
+        if not names:
+            sheet_arg = XLSX_ALL_SHEETS
+        elif len(names) == 1:
+            sheet_arg = names[0]
+        else:
+            sheet_arg = names
+        if s['same_columns']:
+            column_arg = s['column']
+        else:
+            column_arg = {n: s['columns'].get(n, s['column']) for n in names}
+            if not column_arg:
+                column_arg = s['column']
+    return sheet_arg, column_arg
+
+
 DEFAULT_SCAN = {
     'mask': '*_01', 'compare_mask': '*_01', 'compare': False,
     'compare_mode': 'missing_pair', 'find_mode': 'not_exists',
     'ext_choice': EXT_ALL, 'custom_ext': '.jpg, .png', 'exts': None,
     'use_list': False, 'list_articles': [], 'list_match': 'exact',
     'mask_normalize': True,
+    'article_list_settings': dict(DEFAULT_ARTICLE_LIST_SETTINGS),
 }
 
 DEFAULT_GENERAL = {
@@ -847,19 +915,115 @@ def load_list_from_csv(path, column=0):
     return result
 
 
-def load_list_from_xlsx(path, column=0):
+def _xlsx_col_letter(index):
+    """Номер колонки (0-based) -> буква Excel: 0 -> 'A', 25 -> 'Z', 26 -> 'AA'."""
+    n = int(index) + 1
+    letters = ''
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(ord('A') + rem) + letters
+    return letters or 'A'
+
+
+def _xlsx_col_index(column):
+    """Колонка -> индекс (0-based).
+
+    Принимает букву ('A', 'B', ... 'AA'), номер (0 — первая колонка)
+    или строку с числом (1 = A — как в Excel). Пустая строка -> 0 ('A').
+    """
+    if isinstance(column, bool):
+        column = int(column)
+    if isinstance(column, int):
+        return max(0, column)
+    s = str(column or '').strip().upper()
+    if not s:
+        return 0
+    if s.isdigit():
+        # 1 = A (как в Excel); '0' тоже первая колонка
+        return max(0, int(s) - 1)
+    idx = 0
+    for ch in s:
+        if 'A' <= ch <= 'Z':
+            idx = idx * 26 + (ord(ch) - ord('A') + 1)
+        else:
+            raise ValueError(f'Некорректная колонка: {column!r}')
+    return idx - 1 if idx > 0 else 0
+
+
+def get_xlsx_sheets(path):
+    """Список имён листов книги .xlsx (в порядке их следования в файле)."""
     if not HAS_OPENPYXL:
         raise ImportError('openpyxl не установлен. Установите: pip install openpyxl')
     wb = load_workbook(path, read_only=True, data_only=True)
-    ws = wb.active
+    try:
+        return list(wb.sheetnames)
+    finally:
+        wb.close()
+
+
+def load_list_from_xlsx(path, sheet_name=None, column='A', return_info=False):
+    """Чтение списка артикулов из .xlsx с выбором листов и колонок.
+
+    sheet_name:
+        None или 'ALL'   — читать все листы книги;
+        строка           — имя одного листа;
+        список / кортеж  — несколько листов.
+    column:
+        буква ('A', 'B', ...), номер (0 — первая колонка) — для всех листов;
+        dict {имя листа: колонка} — своя колонка для каждого листа
+        (листы, которых нет в dict, читаются из колонки 'A').
+    return_info:
+        True -> (items, info); info = {'file', 'sheets': [{'name','column','count'}], 'total'}.
+
+    Возвращает объединённый список артикулов без дублей.
+    """
+    if not HAS_OPENPYXL:
+        raise ImportError('openpyxl не установлен. Установите: pip install openpyxl')
+    wb = load_workbook(path, read_only=True, data_only=True)
     result = []
-    for row in ws.iter_rows(values_only=True):
-        if row is not None and len(row) > column:
-            v = row[column]
-            if v is not None:
-                s = str(v).strip()
-                if s: result.append(s)
-    wb.close()
+    seen = set()
+    info = {'file': path, 'sheets': [], 'total': 0}
+    try:
+        all_names = list(wb.sheetnames)
+        # --- какие листы читать ---
+        if sheet_name is None:
+            targets = all_names
+        elif isinstance(sheet_name, str):
+            if sheet_name.strip().upper() == 'ALL':
+                targets = all_names
+            elif sheet_name in all_names:
+                targets = [sheet_name]
+            else:
+                raise ValueError(f'Лист «{sheet_name}» не найден. '
+                                 f'Есть: {", ".join(all_names)}')
+        else:
+            wanted = [str(n) for n in sheet_name]
+            targets = [n for n in all_names if n in wanted]
+            if not targets:
+                raise ValueError('Ни один из выбранных листов не найден. '
+                                 f'Есть: {", ".join(all_names)}')
+        # --- какую колонку брать на каждом листе ---
+        cols_map = column if isinstance(column, dict) else None
+        for name in targets:
+            col_value = cols_map.get(name, 'A') if cols_map is not None else column
+            cidx = _xlsx_col_index(col_value)
+            ws = wb[name]
+            before = len(result)
+            for row in ws.iter_rows(values_only=True):
+                if row is not None and len(row) > cidx:
+                    v = row[cidx]
+                    if v is not None:
+                        s = str(v).strip()
+                        if s and s not in seen:
+                            seen.add(s); result.append(s)
+            info['sheets'].append({'name': name,
+                                   'column': _xlsx_col_letter(cidx),
+                                   'count': len(result) - before})
+    finally:
+        wb.close()
+    info['total'] = len(result)
+    if return_info:
+        return result, info
     return result
 
 
@@ -962,7 +1126,12 @@ ArtFlow Manager — краткое руководство
     • вставить руками;
     • загрузить из .txt (одна строка — один артикул);
     • загрузить из .csv (укажите номер столбца);
-    • загрузить из .xlsx (укажите номер столбца);
+    • загрузить из .xlsx — в панели «Excel: листы и колонки»
+      выбираются листы книги («Все листы» или отдельные листы
+      в списке) и колонка (буква Excel: A, B, C …). Если снять
+      галочку «Одинаковые колонки на всех листах», для каждого
+      листа можно указать свою колонку. Выбор сохраняется
+      в settings.json (article_list_settings);
     • загрузить из .docx (из таблиц или абзацев).
 
   Режим совпадения:
@@ -1257,14 +1426,37 @@ class AboutDialog(tk.Toplevel):
 #  ДИАЛОГ СПИСКА АРТИКУЛОВ
 # ============================================================
 class ArticleListDialog(tk.Toplevel):
-    def __init__(self, parent, current_list, current_match):
+    def __init__(self, parent, current_list, current_match, current_settings=None):
         super().__init__(parent)
         self.title('Список артикулов')
-        self.geometry('640x640')
+        self.geometry('780x820')
+        self.minsize(720, 700)
         self.transient(parent); self.grab_set()
         self.result = None
         self.match_mode = tk.StringVar(value=current_match)
+        # Выбор листов/колонок Excel (settings.json -> article_list_settings)
+        self.list_settings = normalize_article_list_settings(current_settings)
+        self.xlsx_file = self.list_settings.get('file', '')
+        self.xlsx_sheets = []            # имена листов открытого файла
+        self.col_vars = {}               # имя листа -> StringVar (своя колонка)
+        self.all_sheets_var = tk.BooleanVar(value=self.list_settings.get('all_sheets', True))
+        self.same_cols_var = tk.BooleanVar(value=self.list_settings.get('same_columns', True))
+        self.column_var = tk.StringVar(value=self.list_settings.get('column', 'A') or 'A')
         self._build(); self._load(current_list)
+        # Если в настройках сохранён Excel-файл — показать его листы и выбор
+        if self.xlsx_file and os.path.exists(self.xlsx_file) and HAS_OPENPYXL:
+            try:
+                self._show_xlsx_sheets(self.xlsx_file)
+                for i, name in enumerate(self.xlsx_sheets):
+                    if name in (self.list_settings.get('sheets', []) or []):
+                        self.lb_sheets.selection_set(i)
+                for name, col in (self.list_settings.get('columns', {}) or {}).items():
+                    self._col_var(name).set(col)
+                self._on_xlsx_options_changed()
+            except Exception:
+                self._reset_xlsx_panel()
+        else:
+            self._reset_xlsx_panel()
         self.protocol('WM_DELETE_WINDOW', self._cancel)
         self.update_idletasks()
         x = parent.winfo_x() + (parent.winfo_width() - self.winfo_width()) // 2
@@ -1272,10 +1464,16 @@ class ArticleListDialog(tk.Toplevel):
         self.geometry(f'+{x}+{y}')
 
     def _build(self):
+        # Кнопки пакуем первыми с side=BOTTOM, чтобы их не сжимало
+        btn = tk.Frame(self); btn.pack(fill=tk.X, side=tk.BOTTOM, pady=10, padx=10)
+        tk.Button(btn, text='Отмена', command=self._cancel, width=12).pack(side=tk.RIGHT, padx=5)
+        tk.Button(btn, text='OK', command=self._ok, width=12, bg='#e1f5fe').pack(side=tk.RIGHT)
+        self.lbl_count = tk.Label(self, text='', anchor=tk.W, fg='#333', font=('Segoe UI', 9))
+        self.lbl_count.pack(fill=tk.X, side=tk.BOTTOM, padx=10, pady=(4, 2))
         top = tk.Frame(self); top.pack(fill=tk.X, padx=10, pady=(10, 0))
         tk.Label(top, text='Вставьте список — один артикул на строку:',
                  font=('Segoe UI', 9, 'bold')).pack(anchor=tk.W)
-        self.text = scrolledtext.ScrolledText(self, wrap=tk.NONE, font=('Consolas', 10))
+        self.text = scrolledtext.ScrolledText(self, wrap=tk.NONE, font=('Consolas', 10), height=8)
         self.text.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
         bar = tk.Frame(self); bar.pack(fill=tk.X, padx=10, pady=2)
         tk.Button(bar, text='📁 .txt', command=lambda: self._load_file('txt'), width=12).pack(side=tk.LEFT, padx=2)
@@ -1289,13 +1487,130 @@ class ArticleListDialog(tk.Toplevel):
         tk.Radiobutton(opt, text='Содержит', variable=self.match_mode, value='contains').pack(side=tk.LEFT, padx=6)
         tk.Label(opt, text='(если артикул является частью названия папки)',
                  fg='#888', font=('Segoe UI', 7)).pack(side=tk.LEFT, padx=8)
-        self.lbl_count = tk.Label(self, text='', anchor=tk.W, fg='#333', font=('Segoe UI', 9))
-        self.lbl_count.pack(fill=tk.X, padx=10, pady=(4, 2))
-        btn = tk.Frame(self); btn.pack(fill=tk.X, side=tk.BOTTOM, pady=10, padx=10)
-        tk.Button(btn, text='Отмена', command=self._cancel, width=12).pack(side=tk.RIGHT, padx=5)
-        tk.Button(btn, text='OK', command=self._ok, width=12, bg='#e1f5fe').pack(side=tk.RIGHT)
+        self._build_xlsx_panel()
         self.text.bind('<KeyRelease>', lambda e: self._update_count())
         self.text.bind('<<Paste>>', lambda e: self.after(50, self._update_count))
+
+    # ---------- Панель «Excel: листы и колонки» ----------
+    def _build_xlsx_panel(self):
+        panel = tk.LabelFrame(self, text='Excel: листы и колонки источника',
+                              font=('Segoe UI', 9, 'bold'), padx=8, pady=4)
+        panel.pack(fill=tk.X, padx=10, pady=(2, 4))
+        self.lbl_xlsx_file = tk.Label(panel, text='Файл не выбран',
+                                      anchor=tk.W, justify=tk.LEFT, wraplength=720,
+                                      fg='#555', font=('Segoe UI', 8))
+        self.lbl_xlsx_file.pack(fill=tk.X)
+        row_top = tk.Frame(panel); row_top.pack(fill=tk.X, pady=(4, 2))
+        self.chk_all_sheets = tk.Checkbutton(
+            row_top, text='Все листы', variable=self.all_sheets_var,
+            command=self._on_xlsx_options_changed, font=('Segoe UI', 9, 'bold'))
+        self.chk_all_sheets.pack(side=tk.LEFT)
+        tk.Label(row_top, text='   Колонка:', font=('Segoe UI', 9)).pack(side=tk.LEFT)
+        self.entry_column = tk.Entry(row_top, textvariable=self.column_var, width=6,
+                                     font=('Consolas', 10))
+        self.entry_column.pack(side=tk.LEFT, padx=4)
+        tk.Label(row_top, text='(буква Excel: A, B, C …)',
+                 fg='#888', font=('Segoe UI', 7)).pack(side=tk.LEFT, padx=4)
+        tk.Label(panel, text='Листы книги (Ctrl — несколько):',
+                 fg='#444', font=('Segoe UI', 8)).pack(anchor=tk.W, pady=(2, 0))
+        lb_wrap = tk.Frame(panel); lb_wrap.pack(fill=tk.X)
+        self.lb_sheets = tk.Listbox(lb_wrap, height=4, selectmode=tk.EXTENDED,
+                                    font=('Segoe UI', 9), exportselection=False)
+        self.lb_sheets.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        sb = tk.Scrollbar(lb_wrap, orient=tk.VERTICAL, command=self.lb_sheets.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.lb_sheets.config(yscrollcommand=sb.set)
+        self.lb_sheets.bind('<<ListboxSelect>>', lambda e: self._on_xlsx_options_changed())
+        self.chk_same_cols = tk.Checkbutton(
+            panel, text='Одинаковые колонки на всех листах',
+            variable=self.same_cols_var, command=self._on_xlsx_options_changed,
+            font=('Segoe UI', 9))
+        self.chk_same_cols.pack(anchor=tk.W, pady=(2, 0))
+        self.frame_cols = tk.Frame(panel)
+        self.frame_cols.pack(fill=tk.X, pady=(2, 0))
+        row_btn = tk.Frame(panel); row_btn.pack(fill=tk.X, pady=(4, 0))
+        tk.Button(row_btn, text='🔄 Загрузить из Excel',
+                  command=self._reload_xlsx).pack(side=tk.LEFT)
+        tk.Button(row_btn, text='✖ Сбросить выбор Excel',
+                  command=self._reset_xlsx_panel).pack(side=tk.LEFT, padx=6)
+        self._on_xlsx_options_changed()
+
+    def _reset_xlsx_panel(self):
+        self.xlsx_file = ''
+        self.xlsx_sheets = []
+        self.col_vars = {}
+        if hasattr(self, 'lb_sheets'):
+            self.lb_sheets.config(state=tk.NORMAL)
+            self.lb_sheets.delete(0, tk.END)
+        if hasattr(self, 'lbl_xlsx_file'):
+            self.lbl_xlsx_file.config(text='Файл не выбран (список не из Excel)')
+        self._on_xlsx_options_changed()
+
+    def _show_xlsx_sheets(self, fp):
+        """Заполнить список листов для выбранного файла .xlsx."""
+        names = get_xlsx_sheets(fp)
+        if not names:
+            raise ValueError('В книге нет листов')
+        self.xlsx_file = fp
+        self.xlsx_sheets = names
+        # у Listbox в состоянии DISABLED вставка не работает — включаем
+        self.lb_sheets.config(state=tk.NORMAL)
+        self.lb_sheets.delete(0, tk.END)
+        for name in names:
+            self.lb_sheets.insert(tk.END, name)
+        self.lbl_xlsx_file.config(
+            text=f'Файл: {os.path.basename(fp)}  ({len(names)} лист(ов))')
+
+    def _selected_sheet_names(self):
+        return [self.xlsx_sheets[i] for i in self.lb_sheets.curselection()
+                if 0 <= i < len(self.xlsx_sheets)]
+
+    def _target_sheets(self):
+        if not self.xlsx_sheets:
+            return []
+        if self.all_sheets_var.get():
+            return list(self.xlsx_sheets)
+        return self._selected_sheet_names()
+
+    def _col_var(self, sheet):
+        var = self.col_vars.get(sheet)
+        if var is None:
+            default_col = ((self.list_settings.get('columns', {}) or {}).get(sheet)
+                           or self.column_var.get().strip().upper()
+                           or self.list_settings.get('column', 'A') or 'A')
+            var = tk.StringVar(value=default_col)
+            self.col_vars[sheet] = var
+        return var
+
+    def _on_xlsx_options_changed(self):
+        if not hasattr(self, 'lb_sheets'):
+            return
+        has_file = bool(self.xlsx_file and self.xlsx_sheets)
+        all_sheets = bool(self.all_sheets_var.get())
+        # список листов активен только когда «Все листы» снят и файл загружен
+        self.lb_sheets.config(state=(tk.NORMAL if (has_file and not all_sheets)
+                                     else tk.DISABLED))
+        self.chk_all_sheets.config(state=tk.NORMAL if has_file else tk.DISABLED)
+        self.chk_same_cols.config(state=tk.NORMAL if has_file else tk.DISABLED)
+        same_cols = bool(self.same_cols_var.get())
+        self.entry_column.config(state=(tk.NORMAL if (has_file and same_cols)
+                                        else tk.DISABLED))
+        for child in self.frame_cols.winfo_children():
+            child.destroy()
+        if has_file and not same_cols:
+            targets = self._target_sheets()
+            if not targets:
+                tk.Label(self.frame_cols, text='Выберите лист(ы) в списке выше',
+                         fg='#a00', font=('Segoe UI', 8)).pack(anchor=tk.W)
+                return
+            tk.Label(self.frame_cols, text='Колонка для каждого листа:',
+                     fg='#444', font=('Segoe UI', 8)).pack(anchor=tk.W)
+            grid = tk.Frame(self.frame_cols); grid.pack(fill=tk.X)
+            for r, name in enumerate(targets):
+                tk.Label(grid, text=name, anchor=tk.W, width=28,
+                         font=('Segoe UI', 9)).grid(row=r, column=0, sticky=tk.W)
+                tk.Entry(grid, textvariable=self._col_var(name), width=6,
+                         font=('Consolas', 10)).grid(row=r, column=1, sticky=tk.W, padx=4)
 
     def _update_count(self):
         self.lbl_count.config(text=f'Артикулов: {len(self._get_items())}')
@@ -1316,6 +1631,92 @@ class ArticleListDialog(tk.Toplevel):
 
     def _clear(self):
         self.text.delete(1.0, tk.END); self._update_count()
+
+    def _collect_xlsx_settings(self):
+        """Текущий выбор листов/колонок в виде словаря article_list_settings."""
+        s = dict(DEFAULT_ARTICLE_LIST_SETTINGS)
+        s['file'] = self.xlsx_file or ''
+        s['all_sheets'] = bool(self.all_sheets_var.get())
+        s['sheets'] = [] if s['all_sheets'] else self._selected_sheet_names()
+        s['same_columns'] = bool(self.same_cols_var.get())
+        s['column'] = (self.column_var.get().strip().upper() or 'A')
+        s['columns'] = {name: (var.get().strip().upper() or 'A')
+                        for name, var in self.col_vars.items()}
+        if self.xlsx_file and self.list_settings.get('file') == self.xlsx_file:
+            s['file_mtime'] = self.list_settings.get('file_mtime', 0)
+        else:
+            s['file_mtime'] = 0
+        return normalize_article_list_settings(s)
+
+    def _update_xlsx_info(self, info=None):
+        if not self.xlsx_file:
+            self.lbl_xlsx_file.config(text='Файл не выбран (список не из Excel)')
+            return
+        info = info or {}
+        parts = [f"{sh['name']}:{sh['column']} ({sh['count']})"
+                 for sh in info.get('sheets', [])]
+        total = info.get('total', len(self._get_items()))
+        txt = (f"Файл: {os.path.basename(self.xlsx_file)} | "
+               f"листов: {len(self.xlsx_sheets)} | артикулов: {total}")
+        if parts:
+            txt += ' | ' + '; '.join(parts)
+        self.lbl_xlsx_file.config(text=txt)
+
+    def _load_xlsx_file(self, fp):
+        """Пользователь выбрал .xlsx: показать листы и прочитать по настройкам."""
+        try:
+            self._show_xlsx_sheets(fp)
+        except Exception as e:
+            messagebox.showerror('Ошибка загрузки', f'{type(e).__name__}:\n{e}')
+            return
+        if (self.list_settings.get('file', '') or '') == fp:
+            # тот же файл — вернуть сохранённый выбор листов/колонок
+            self.all_sheets_var.set(bool(self.list_settings.get('all_sheets', True)))
+            self.same_cols_var.set(bool(self.list_settings.get('same_columns', True)))
+            self.column_var.set(self.list_settings.get('column', 'A') or 'A')
+            self.lb_sheets.selection_clear(0, tk.END)
+            saved_sheets = self.list_settings.get('sheets', []) or []
+            for i, name in enumerate(self.xlsx_sheets):
+                if name in saved_sheets:
+                    self.lb_sheets.selection_set(i)
+            self.col_vars = {}
+            for name, col in (self.list_settings.get('columns', {}) or {}).items():
+                self._col_var(name).set(col)
+        else:
+            # новый файл — по умолчанию все листы, колонка A
+            self.all_sheets_var.set(True)
+            self.same_cols_var.set(True)
+            self.column_var.set('A')
+            self.col_vars = {}
+            self.lb_sheets.selection_clear(0, tk.END)
+        self._on_xlsx_options_changed()
+        self._reload_xlsx()
+
+    def _reload_xlsx(self):
+        """Прочитать артикулы из Excel по текущему выбору листов и колонок."""
+        if not self.xlsx_file or not os.path.exists(self.xlsx_file):
+            messagebox.showinfo('Excel', 'Сначала выберите файл .xlsx кнопкой «📗 .xlsx».')
+            return
+        settings = self._collect_xlsx_settings()
+        if not settings['all_sheets'] and not settings['sheets']:
+            messagebox.showwarning('Excel', 'Выберите хотя бы один лист в списке '
+                                            '(или включите «Все листы»).')
+            return
+        sheet_arg, column_arg = xlsx_selection_from_settings(settings)
+        try:
+            items, info = load_list_from_xlsx(self.xlsx_file, sheet_name=sheet_arg,
+                                              column=column_arg, return_info=True)
+        except Exception as e:
+            messagebox.showerror('Ошибка загрузки', f'{type(e).__name__}:\n{e}')
+            return
+        if not items:
+            messagebox.showinfo('Пусто', 'В выбранных листах/колонках не найдено '
+                                         'ни одного артикула.')
+            return
+        settings['file_mtime'] = os.path.getmtime(self.xlsx_file)
+        self.list_settings = settings
+        self._load(items)
+        self._update_xlsx_info(info)
 
     def _load_file(self, kind):
         items = []
@@ -1339,9 +1740,9 @@ class ArticleListDialog(tk.Toplevel):
                 fp = filedialog.askopenfilename(title='Выберите Excel файл',
                     filetypes=[('Excel', '*.xlsx'), ('Все файлы', '*.*')])
                 if not fp: return
-                col = self._ask_column('Excel', 'номер столбца (0 = A, 1 = B, ...)')
-                if col is None: return
-                items = load_list_from_xlsx(fp, col)
+                # листы и колонки выбираются в панели «Excel» этого диалога
+                self._load_xlsx_file(fp)
+                return
             elif kind == 'docx':
                 if not HAS_DOCX:
                     messagebox.showerror('Нет библиотеки', DOCX_UNAVAILABLE_MSG)
@@ -1358,6 +1759,9 @@ class ArticleListDialog(tk.Toplevel):
         for v in items:
             if v not in seen:
                 seen.add(v); uniq.append(v)
+        # список загружен не из Excel — настройки листов/колонок сбрасываем,
+        # чтобы скан не перечитывал старый Excel-файл
+        self._reset_xlsx_panel()
         self._load(uniq)
 
     def _ask_column(self, kind, hint):
@@ -1388,7 +1792,12 @@ class ArticleListDialog(tk.Toplevel):
             if not messagebox.askyesno('Внимание',
                 f'В списке {len(items)} артикулов.\nРежим «Содержит» может работать медленно.\n\nПродолжить?'):
                 return
-        self.result = (items, mode); self.destroy()
+        # выбор листов/колонок сохраняем только когда список реально из Excel
+        if self.xlsx_file and os.path.exists(self.xlsx_file):
+            self.list_settings = self._collect_xlsx_settings()
+        else:
+            self.list_settings = normalize_article_list_settings({})
+        self.result = (items, mode, self.list_settings); self.destroy()
 
     def _cancel(self):
         self.result = None; self.destroy()
@@ -1484,20 +1893,28 @@ class ScanSettingsDialog(tk.Toplevel):
         tk.Button(btn, text="OK", command=self._ok, width=12, bg="#e1f5fe").pack(side=tk.RIGHT)
 
     def _edit_list(self):
-        dlg = ArticleListDialog(self, self.current.get('list_articles', []),
-                                self.current.get('list_match', 'exact'))
+        dlg = ArticleListDialog(
+            self, self.current.get('list_articles', []),
+            self.current.get('list_match', 'exact'),
+            self.current.get('article_list_settings', {}))
         self.wait_window(dlg)
         if dlg.result is not None:
-            items, mode = dlg.result
+            items, mode, als = dlg.result
             self.current['list_articles'] = items
             self.current['list_match'] = mode
+            self.current['article_list_settings'] = als
             self._update_list_info()
 
     def _update_list_info(self):
         items = self.current.get('list_articles', [])
         mode = self.current.get('list_match', 'exact')
         mode_str = 'точное' if mode == 'exact' else 'содержит'
-        self.lbl_list_info.config(text=f'Список: {len(items)} арт. ({mode_str})')
+        txt = f'Список: {len(items)} арт. ({mode_str})'
+        als = normalize_article_list_settings(
+            self.current.get('article_list_settings', {}))
+        if als.get('file'):
+            txt += f" | Excel: {os.path.basename(als['file'])}"
+        self.lbl_list_info.config(text=txt)
 
     def _on_ext(self):
         st = tk.NORMAL if self.ext_choice.get() == EXT_CUSTOM else tk.DISABLED
@@ -1553,7 +1970,9 @@ class ScanSettingsDialog(tk.Toplevel):
             'custom_ext': self.entry_custom_ext.get(), 'exts': exts,
             'use_list': self.use_list_var.get(),
             'list_articles': list(self.current.get('list_articles', [])),
-            'list_match': self.current.get('list_match', 'exact')}
+            'list_match': self.current.get('list_match', 'exact'),
+            'article_list_settings': normalize_article_list_settings(
+                self.current.get('article_list_settings', {}))}
         self.destroy()
 
     def _cancel(self):
@@ -1836,6 +2255,9 @@ class App:
                         exts.add(it)
                 s['exts'] = exts
             self.scan_settings.update(s)
+        # выбор листов/колонок Excel — всегда полный словарь (в т.ч. для старых settings.json)
+        self.scan_settings['article_list_settings'] = normalize_article_list_settings(
+            self.scan_settings.get('article_list_settings', {}))
         if 'general_settings' in data:
             self.general_settings.update(data['general_settings'])
         self.path_var = tk.StringVar(value=data.get('last_path', ''))
@@ -2895,8 +3317,35 @@ class App:
         fmode = st.get('find_mode', 'exists')
         exts = st.get('exts')
         use_list = st.get('use_list', False)
-        list_articles = st.get('list_articles', [])
+        list_articles = list(st.get('list_articles', []))
         list_match = st.get('list_match', 'exact')
+        list_refresh_note = ""
+        # Excel-источник списка: если сохранён файл и он изменился (или список пуст),
+        # перечитываем артикулы по сохранённым листам/колонкам (article_list_settings)
+        als = normalize_article_list_settings(st.get('article_list_settings', {}))
+        if use_list and als.get('file'):
+            fp = als['file']
+            if os.path.exists(fp):
+                try:
+                    file_mtime = os.path.getmtime(fp)
+                    changed = abs(file_mtime - float(als.get('file_mtime') or 0)) > 1e-6
+                    if changed or not list_articles:
+                        sheet_arg, column_arg = xlsx_selection_from_settings(als)
+                        fresh, xinfo = load_list_from_xlsx(
+                            fp, sheet_name=sheet_arg, column=column_arg, return_info=True)
+                        if fresh:
+                            list_articles = fresh
+                            parts = ", ".join(
+                                f"{s['name']}:{s['column']} ({s['count']})"
+                                for s in xinfo.get('sheets', []))
+                            list_refresh_note = (
+                                f"Список обновлён из Excel: {len(fresh)} арт. "
+                                f"({os.path.basename(fp)}" +
+                                (f": {parts}" if parts else "") + ")")
+                except Exception as e:
+                    list_refresh_note = (
+                        f"[!] Не удалось перечитать список из Excel: "
+                        f"{type(e).__name__}: {e}")
         list_set_lower = {a.lower() for a in list_articles} if list_articles else set()
         list_lower = [a.lower() for a in list_articles] if list_match == 'contains' else []
 
@@ -2995,6 +3444,8 @@ class App:
             q.put(("scan", "Нормализация номеров: " +
                           ("ВКЛ (`_1`=`_01`, `_02_2`=`_02`)" if normalize else "ВЫКЛ")))
             if use_list:
+                if list_refresh_note:
+                    q.put(("scan", list_refresh_note))
                 mm = 'точное' if list_match == 'exact' else 'содержит'
                 q.put(("scan", f"Фильтр по списку: ВКЛ ({len(list_articles)} арт., {mm})"))
                 q.put(("scan", f"Пропущено папок (нет в списке): {skipped_by_list}"))
