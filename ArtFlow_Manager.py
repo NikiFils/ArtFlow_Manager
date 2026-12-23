@@ -1533,7 +1533,24 @@ class ArticleListDialog(tk.Toplevel):
                   command=self._reload_xlsx).pack(side=tk.LEFT)
         tk.Button(row_btn, text='✖ Сбросить выбор Excel',
                   command=self._reset_xlsx_panel).pack(side=tk.LEFT, padx=6)
+        # Текстовый индикатор чтения Excel: «⏳ Чтение Excel…» → «✅ Загружено: N артикулов»
+        self.xlsx_status_var = tk.StringVar(value='')
+        self.lbl_xlsx_status = tk.Label(panel, textvariable=self.xlsx_status_var,
+                                        anchor=tk.W, fg='#555',
+                                        font=('Segoe UI', 8))
+        self.lbl_xlsx_status.pack(fill=tk.X, pady=(3, 0))
         self._on_xlsx_options_changed()
+
+    def _set_xlsx_status(self, text, color='#555'):
+        """Показать статус чтения Excel и сразу перерисовать диалог."""
+        if hasattr(self, 'xlsx_status_var'):
+            self.xlsx_status_var.set(text)
+            if hasattr(self, 'lbl_xlsx_status'):
+                self.lbl_xlsx_status.config(fg=color)
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
 
     def _reset_xlsx_panel(self):
         self.xlsx_file = ''
@@ -1544,10 +1561,12 @@ class ArticleListDialog(tk.Toplevel):
             self.lb_sheets.delete(0, tk.END)
         if hasattr(self, 'lbl_xlsx_file'):
             self.lbl_xlsx_file.config(text='Файл не выбран (список не из Excel)')
+        self._set_xlsx_status('')
         self._on_xlsx_options_changed()
 
     def _show_xlsx_sheets(self, fp):
         """Заполнить список листов для выбранного файла .xlsx."""
+        self._set_xlsx_status('⏳ Чтение Excel…', '#0b6')
         names = get_xlsx_sheets(fp)
         if not names:
             raise ValueError('В книге нет листов')
@@ -1667,6 +1686,7 @@ class ArticleListDialog(tk.Toplevel):
         try:
             self._show_xlsx_sheets(fp)
         except Exception as e:
+            self._set_xlsx_status(f'❌ Ошибка: {type(e).__name__}: {e}', '#b91c1c')
             messagebox.showerror('Ошибка загрузки', f'{type(e).__name__}:\n{e}')
             return
         if (self.list_settings.get('file', '') or '') == fp:
@@ -1699,17 +1719,23 @@ class ArticleListDialog(tk.Toplevel):
             return
         settings = self._collect_xlsx_settings()
         if not settings['all_sheets'] and not settings['sheets']:
+            self._set_xlsx_status('❌ Ошибка: не выбран ни один лист', '#b91c1c')
             messagebox.showwarning('Excel', 'Выберите хотя бы один лист в списке '
                                             '(или включите «Все листы»).')
             return
         sheet_arg, column_arg = xlsx_selection_from_settings(settings)
+        # Индикатор загрузки: update_idletasks() перерисует окно до чтения книги
+        self._set_xlsx_status('⏳ Чтение Excel…', '#0b6')
         try:
             items, info = load_list_from_xlsx(self.xlsx_file, sheet_name=sheet_arg,
                                               column=column_arg, return_info=True)
         except Exception as e:
+            self._set_xlsx_status(f'❌ Ошибка: {type(e).__name__}: {e}', '#b91c1c')
             messagebox.showerror('Ошибка загрузки', f'{type(e).__name__}:\n{e}')
             return
         if not items:
+            self._set_xlsx_status('❌ Ошибка: в выбранных листах/колонках '
+                                  'не найдено ни одного артикула', '#b91c1c')
             messagebox.showinfo('Пусто', 'В выбранных листах/колонках не найдено '
                                          'ни одного артикула.')
             return
@@ -1717,6 +1743,7 @@ class ArticleListDialog(tk.Toplevel):
         self.list_settings = settings
         self._load(items)
         self._update_xlsx_info(info)
+        self._set_xlsx_status(f'✅ Загружено: {len(items)} артикулов', '#0b6')
 
     def _load_file(self, kind):
         items = []

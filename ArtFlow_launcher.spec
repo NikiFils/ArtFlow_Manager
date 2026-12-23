@@ -16,6 +16,14 @@ import os
 # Точка входа: путь считается от папки самого spec-файла.
 SCRIPT = os.path.join(SPECPATH, 'ArtFlow_launcher.pyw')
 
+# Иконка .exe: ключ --icon при сборке по spec-файлу PyInstaller игнорирует,
+# поэтому путь задаётся здесь. Положите icon.ico (16/32/48/256) в папку icon/
+# и пересоберите — иконка подхватится сама; без файла сборка идёт со
+# стандартной иконкой PyInstaller.
+ICON = os.path.join(SPECPATH, 'icon', 'icon.ico')
+if not os.path.exists(ICON):
+    ICON = None
+
 # tkinter импортируется внутри LauncherWindow.__init__ (ленивая загрузка),
 # поэтому его надёжнее указать явно.
 hiddenimports = ['tkinter']
@@ -54,4 +62,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=ICON,
 )

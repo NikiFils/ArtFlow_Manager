@@ -23,6 +23,14 @@ from PyInstaller.utils.hooks import collect_all
 # можно запускать из любого каталога.
 SCRIPT = os.path.join(SPECPATH, 'ArtFlow_Manager.py')
 
+# Иконка .exe: ключ --icon при сборке по spec-файлу PyInstaller игнорирует,
+# поэтому путь задаётся здесь. Положите icon.ico (16/32/48/256) в папку icon/
+# и пересоберите — иконка подхватится сама; без файла сборка идёт со
+# стандартной иконкой PyInstaller.
+ICON = os.path.join(SPECPATH, 'icon', 'icon.ico')
+if not os.path.exists(ICON):
+    ICON = None
+
 datas = []
 binaries = []
 hiddenimports = []
@@ -76,5 +84,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=ICON,
 )
 

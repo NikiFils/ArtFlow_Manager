@@ -1,0 +1,6 @@
+# Папка для иконки .exe.
+#
+# Положите сюда icon.ico (16/32/48/256 px) и пересоберите .exe — spec-файлы
+# подхватят иконку автоматически:
+#   pyinstaller --noconfirm --clean --distpath OUT "ArtFlow Manager.spec"
+#   pyinstaller --noconfirm --clean --distpath OUT "ArtFlow_launcher.spec"
