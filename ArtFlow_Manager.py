@@ -98,6 +98,18 @@ try:
 except ImportError:
     HAS_DOCX = False
 
+# Pillow — ТОЛЬКО для «изменять размер изображений (PNG/JPG)» в редакторе.
+# Библиотека НЕ обязательна: в REQUIRED_PACKAGES она есть, но с флагом
+# обязательности False — без неё программа запускается (оранжевое окно
+# «неполный набор библиотек», без выхода), ресайз просто пропускается
+# (файлы копируются как есть) с предупреждением. Лончер её поставит сам.
+HAS_PIL = False
+try:
+    from PIL import Image as PILImage
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
 # Старые имена флагов — оставлены для совместимости
 HAS_TRASH = HAS_SEND2TRASH
 HAS_XLSX = HAS_OPENPYXL
@@ -170,11 +182,16 @@ def log_libraries_report():
 #  библиотеку достаточно добавить сюда — лончер подхватит её сам.
 #  Обязательность = True: без библиотеки программа НЕ запускается —
 #  красное окно «не хватает библиотек» и выход с кодом 1 после «ОК».
+#  Обязательность = False (Pillow): оранжевое окно «неполный набор
+#  библиотек», программа запускается, часть функций отключена.
 # ============================================================
 REQUIRED_PACKAGES = [
     ("send2trash", "send2trash", "Удаление в Корзину", True),
     ("openpyxl", "openpyxl", "Excel (.xlsx)", True),
     ("docx", "python-docx", "Word (.docx)", True),
+    # Pillow — НЕобязательная (False): без неё программа запускается и работает
+    # как раньше, недоступно только «Изменять размер изображений (PNG/JPG)».
+    ("PIL", "Pillow", "Изменение размера изображений (PNG/JPG)", False),
 ]
 
 # Имена лончера — показываются в окне, если библиотек не хватает.
@@ -640,6 +657,198 @@ def matches_number_mask(stem, article, want):
     if want is None: return False
     parts = split_numbered(stem, article)
     return bool(parts) and parts[0] == want
+
+
+# ---------- ПОДГОТОВКА ИЗОБРАЖЕНИЙ (раскладка по артикулам + ресайз) ----------
+# Всё новое, включается галочками в редакторе (по умолчанию ВЫКЛ).
+# На существующую логику масок/копирования/нормализации не влияет.
+ARTICLE_SPLIT_RE = re.compile(r'[_\s]')
+RESIZE_EXTS = {'.png', '.jpg', '.jpeg'}   # эти форматы изменяем (PNG/JPG)
+PSD_EXTS = {'.psd'}                       # PSD не трогаем — копируем как есть
+
+
+def article_folder_name(src_folder, fname, rel_folder=""):
+    """Имя папки-артикула для «Раскладывать файлы по папкам артикулов».
+
+    * Файл лежит в папке-артикуле (rel_folder не корень и имя файла не
+      противоречит имени папки)  →  имя папки-источника:  67256\\67256 1.PNG → «67256»;
+    * файлы лежат «в общей куче» (корень скана / имя не связано с папкой)
+      →  префикс имени файла до первого разделителя «_» или пробела:
+      67256.PNG → «67256», 67256 1.PNG → «67256», 67256_pr.jpg → «67256»;
+    * ничего не вышло → имя папки, иначе «_».
+    """
+    folder = os.path.basename(os.path.normpath(src_folder)) if src_folder else ""
+    stem = os.path.splitext(fname)[0]
+    prefix = ARTICLE_SPLIT_RE.split(stem, 1)[0].strip()
+    if rel_folder not in ("", ".") and folder:
+        # Файл лежит в папке: артикул — имя папки, если имя файла ему не
+        # противоречит (начинается с него), префикса нет или папка — число.
+        if (not prefix or stem.lower().startswith(folder.lower())
+                or folder.isdigit()):
+            return folder
+    if prefix:
+        return prefix
+    return folder or "_"
+
+
+# ---------- ДУБЛИКАТЫ АРТИКУЛОВ ----------
+# Артикул — дубликат, если у него больше одного файла (после фильтра файлов,
+# если он задан: в т.ч. фильтра по расширению). Галочка «Копировать только
+# дубликаты в _duplicates/» копирует файлы только таких артикулов в
+# <целевая папка>\_duplicates\ (или ...\_duplicates\<артикул>\ с раскладкой).
+DUPLICATES_DIRNAME = "_duplicates"
+
+
+def files_word(n):
+    """Склонение слова «файл»: 1 файл, 2 файла, 5 файлов."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return "файл"
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return "файла"
+    return "файлов"
+
+
+def ext_filter_label(exts):
+    """Подпись фильтра расширений для лога: {'.png'} -> 'PNG', пусто -> 'без фильтра'."""
+    if not exts:
+        return "без фильтра"
+    names = sorted({str(e).strip().lstrip('.').upper() for e in exts if str(e).strip()})
+    return ", ".join(names) if names else "без фильтра"
+
+
+def collect_article_files(source_items, accept=None):
+    """Разложить файлы записей редактора по артикулам.
+
+    source_items — записи редактора ({'folder_abs', 'folder_rel', 'files'}).
+    accept(path) -> bool — необязательный отбор файлов (None — берём все).
+    Артикул определяется функцией article_folder_name() — той же, что и
+    раскладка по папкам артикулов, поэтому файлы «в общей куче» и файлы
+    в папке-артикуле попадают в одну группу.
+
+    Возвращает {артикул: [{'fname', 'path', 'rec'}, ...]} (порядок сохранён).
+    """
+    groups = {}
+    for rec in source_items or []:
+        folder_abs = rec.get('folder_abs', '')
+        rel = rec.get('folder_rel', '')
+        for fname in rec.get('files', []) or []:
+            path = os.path.join(folder_abs, fname)
+            if not os.path.isfile(path):
+                continue
+            if accept is not None and not accept(path):
+                continue
+            art = article_folder_name(folder_abs, fname, rel)
+            groups.setdefault(art, []).append({'fname': fname, 'path': path, 'rec': rec})
+    return groups
+
+
+def find_duplicate_articles(groups):
+    """Оставить только артикулы с > 1 файлом (порядок артикулов сохраняется)."""
+    return {art: items for art, items in (groups or {}).items() if len(items) > 1}
+
+
+def duplicates_log_line(dups, label="без фильтра", limit=25):
+    """Строка лога: «Дубликаты артикулов (PNG): 2 арт. (список: 67256 (2 файла), ...)»."""
+    dups = dups or {}
+    head = f"Дубликаты артикулов ({label}): {len(dups)} арт."
+    if not dups:
+        return head
+    parts = []
+    for i, (art, items) in enumerate(dups.items()):
+        if i >= limit:
+            parts.append(f"… ещё {len(dups) - limit}")
+            break
+        parts.append(f"{art} ({len(items)} {files_word(len(items))})")
+    return head + " (список: " + ", ".join(parts) + ")"
+
+
+def parse_px(value):
+    """'1024' -> 1024. Пусто / мусор / <= 0 -> 0 (значит «не задано»)."""
+    try:
+        v = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+    return v if v > 0 else 0
+
+
+def resize_image_file(src_path, dst_path, width=0, height=0, dpi=72):
+    """Сохранить PNG/JPG из src_path в dst_path с новым размером (Pillow).
+
+    Пропорции сохраняются, обрезки НЕТ:
+      * заданы и ширина, и высота — картинка вписывается в рамку (W, H)
+        (аналог Image.thumbnail, фильтр LANCZOS). Если пропорции не совпали,
+        вписанная картинка кладётся по центру холста ровно W×H, а свободное
+        место остаётся прозрачным (PNG) или белым (JPG) — это «вписано с полями»;
+      * задана только ширина  — высота = int(W * h / w), холст точно по картинке;
+      * задана только высота  — ширина = int(H * w / h), холст точно по картинке.
+    DPI пишется в метаданные файла.
+
+    Возвращает {'ok': True, 'kind': 'png'|'jpg', 'orig': (w, h),
+                'size': (w, h), 'padded': bool}
+    либо {'ok': False, 'error': 'текст'} — тогда файл не изменён, а
+    частично записанный dst_path удаляется.
+    """
+    if not HAS_PIL:
+        return {'ok': False, 'error': 'не установлена библиотека Pillow'}
+    kind = 'png' if os.path.splitext(dst_path)[1].lower() == '.png' else 'jpg'
+    W, H = parse_px(width), parse_px(height)
+    if W <= 0 and H <= 0:
+        return {'ok': False, 'error': 'не заданы ни ширина, ни высота'}
+    dpi_val = float(parse_px(dpi) or 72)
+    try:
+        with PILImage.open(src_path) as im:
+            im.load()
+            orig_w, orig_h = im.size
+            if orig_w <= 0 or orig_h <= 0:
+                return {'ok': False, 'error': 'нулевой размер изображения'}
+            if W > 0 and H > 0:
+                scale = min(W / float(orig_w), H / float(orig_h))
+                new_w = max(1, min(W, int(round(orig_w * scale))))
+                new_h = max(1, min(H, int(round(orig_h * scale))))
+                canvas = (W, H)
+            elif W > 0:
+                new_w = W
+                new_h = max(1, int(round(orig_h * (W / float(orig_w)))))
+                canvas = (new_w, new_h)
+            else:
+                new_h = H
+                new_w = max(1, int(round(orig_w * (H / float(orig_h)))))
+                canvas = (new_w, new_h)
+            padded = (canvas[0] != new_w or canvas[1] != new_h)
+            resample = getattr(getattr(PILImage, 'Resampling', PILImage), 'LANCZOS')
+            if kind == 'png':
+                work = im if im.mode in ('RGB', 'RGBA', 'L', 'LA', 'P') else im.convert('RGBA')
+                resized = work.resize((new_w, new_h), resample)
+                if padded:
+                    if resized.mode != 'RGBA':
+                        resized = resized.convert('RGBA')
+                    out = PILImage.new('RGBA', canvas, (0, 0, 0, 0))
+                    out.paste(resized, ((canvas[0] - new_w) // 2, (canvas[1] - new_h) // 2))
+                else:
+                    out = resized
+            else:
+                resized = im.convert('RGB').resize((new_w, new_h), resample)
+                if padded:
+                    out = PILImage.new('RGB', canvas, (255, 255, 255))
+                    out.paste(resized, ((canvas[0] - new_w) // 2, (canvas[1] - new_h) // 2))
+                else:
+                    out = resized
+            save_kw = {'dpi': (dpi_val, dpi_val)}
+            if kind == 'png':
+                save_kw['format'] = 'PNG'
+            else:
+                save_kw.update({'format': 'JPEG', 'quality': 95, 'optimize': True})
+            out.save(dst_path, **save_kw)
+            return {'ok': True, 'kind': kind, 'orig': (orig_w, orig_h),
+                    'size': (canvas if padded else out.size), 'padded': padded}
+    except Exception as e:
+        try:
+            if os.path.exists(dst_path):
+                os.remove(dst_path)
+        except OSError:
+            pass
+        return {'ok': False, 'error': f"{type(e).__name__}: {e}"}
 
 
 # Все поддерживаемые форматы даты.
@@ -1248,6 +1457,34 @@ ArtFlow Manager — краткое руководство
     «В ту же папку» — просто обновит дату файлов на месте.
   Сохранять структуру подпапок — при копировании файлов
     в другую папку сохранять вложенность.
+
+  ВЗАИМОИСКЛЮЧАЮЩИЕ ОПЦИИ: «Сохранять структуру подпапок»
+  и «Раскладывать файлы по папкам артикулов» вместе не
+  работают — когда включена одна, вторая серая и снята.
+
+───────────────────────────────────────────────────────────
+ПОДГОТОВКА ИЗОБРАЖЕНИЙ (только для «В другую папку»)
+───────────────────────────────────────────────────────────
+  Раскладывать файлы по папкам артикулов:
+    <целевая папка>\\<артикул>\\<файл>
+    Артикул — имя папки-источника или префикс имени файла.
+    Взаимоисключающе с «Сохранять структуру подпапок».
+
+  Копировать только дубликаты в _duplicates/:
+    Дубликат — артикул, у которого больше одного файла
+    (с учётом фильтра файлов, в т.ч. фильтра по расширению).
+      67256.PNG + 67256 1.PNG  →  артикул 67256 (2 файла)
+    Копируются только файлы таких артикулов:
+      <целевая папка>\\_duplicates\\<файлы>
+    вместе с раскладкой по артикулам:
+      <целевая папка>\\_duplicates\\<артикул>\\<файлы>
+    Не работает при «Удалить». В журнал пишется строка
+    «Дубликаты артикулов (PNG): N арт. (список: …)» и итог
+    «Дубликаты: N артикулов, M файлов скопировано».
+
+  Изменять размер изображений (PNG/JPG) — пропорции
+    сохраняются; PSD не изменяется (копируется как есть).
+    Требуется библиотека Pillow (необязательная).
 
 ═══════════════════════════════════════════════════════════
 
@@ -2211,6 +2448,17 @@ class App:
         # Нормализация номера в имени файла (_1 -> _01, _001 -> _01, _02_2 -> _02_2)
         self.file_normalize = tk.BooleanVar(value=False)
         self.file_normalize_number = tk.StringVar(value="")
+        # Подготовка изображений (всё по умолчанию ВЫКЛ):
+        #   суффикс/префикс имени, раскладка по папкам артикулов, ресайз PNG/JPG
+        self.file_prefix = tk.StringVar(value="")
+        self.file_suffix = tk.StringVar(value="")
+        self.file_group_article = tk.BooleanVar(value=False)
+        # Дубликаты артикулов: копировать только артикулы с >1 файлом в _duplicates/
+        self.file_duplicates_only = tk.BooleanVar(value=False)
+        self.file_resize = tk.BooleanVar(value=False)
+        self.file_resize_width = tk.StringVar(value="1024")
+        self.file_resize_height = tk.StringVar(value="1024")
+        self.file_resize_dpi = tk.StringVar(value="72")
         self.file_filter_mode = tk.StringVar(value="all")
 
         self.editor_filter_exts = tk.StringVar(value="")
@@ -2304,6 +2552,14 @@ class App:
             self.file_add_position.set(es.get('file_add_position', 'suffix'))
             self.file_normalize.set(es.get('file_normalize', False))
             self.file_normalize_number.set(es.get('file_normalize_number', ''))
+            self.file_prefix.set(es.get('file_prefix', ''))
+            self.file_suffix.set(es.get('file_suffix', ''))
+            self.file_group_article.set(es.get('file_group_by_article', False))
+            self.file_duplicates_only.set(es.get('file_duplicates_only', False))
+            self.file_resize.set(es.get('file_resize', False))
+            self.file_resize_width.set(str(es.get('file_resize_width', '1024')))
+            self.file_resize_height.set(str(es.get('file_resize_height', '1024')))
+            self.file_resize_dpi.set(str(es.get('file_resize_dpi', '72')))
             self.file_filter_mode.set(es.get('file_filter_mode', 'all'))
             self.editor_where.set(es.get('where', 'other'))
             self.editor_dest_path.set(es.get('dest_path', ''))
@@ -2337,6 +2593,14 @@ class App:
                 'file_add_position': self.file_add_position.get(),
                 'file_normalize': self.file_normalize.get(),
                 'file_normalize_number': self.file_normalize_number.get(),
+                'file_prefix': self.file_prefix.get(),
+                'file_suffix': self.file_suffix.get(),
+                'file_group_by_article': self.file_group_article.get(),
+                'file_duplicates_only': self.file_duplicates_only.get(),
+                'file_resize': self.file_resize.get(),
+                'file_resize_width': self.file_resize_width.get(),
+                'file_resize_height': self.file_resize_height.get(),
+                'file_resize_dpi': self.file_resize_dpi.get(),
                 'file_filter_mode': self.file_filter_mode.get(),
                 'where': self.editor_where.get(), 'dest_path': self.editor_dest_path.get(),
                 'skip_existing': self.editor_skip_existing.get(),
@@ -2422,10 +2686,27 @@ class App:
         self.left_panel = tk.Frame(self.paned)
         self.paned.add(self.left_panel, minsize=500, width=800, stretch="always")
 
+        # Левая панель прокручивается по вертикали: блок редактора вырос
+        # (суффикс/префикс, подготовка изображений), и на окне обычной высоты
+        # нижние строки (прогресс, «Записей: N») иначе обрезались бы.
+        self.left_canvas = tk.Canvas(self.left_panel, highlightthickness=0, bd=0)
+        self.left_scroll = tk.Scrollbar(self.left_panel, orient=tk.VERTICAL,
+                                        command=self.left_canvas.yview)
+        self.left_canvas.configure(yscrollcommand=self.left_scroll.set)
+        self.left_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.left_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.left_inner = tk.Frame(self.left_canvas)
+        self.left_win = self.left_canvas.create_window((0, 0), window=self.left_inner,
+                                                      anchor="nw")
+        self.left_inner.bind("<Configure>", self._on_left_inner_configure)
+        self.left_canvas.bind("<Configure>", self._on_left_canvas_configure)
+        self.left_panel.bind("<Enter>", self._left_wheel_on)
+        self.left_panel.bind("<Leave>", self._left_wheel_off)
+
         self.right_panel = tk.Frame(self.paned)
         self.paned.add(self.right_panel, minsize=250, width=430, stretch="never")
 
-        self._build_editor_block(self.left_panel)
+        self._build_editor_block(self.left_inner)
         self._build_notebook(self.right_panel)
 
         # Статус-строка
@@ -2447,6 +2728,36 @@ class App:
 
         self.update_scan_info()
         self.update_editor_state()
+
+    # ---------- Прокрутка левой панели (блок редактора) ----------
+    def _on_left_inner_configure(self, event=None):
+        try:
+            self.left_canvas.configure(scrollregion=self.left_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _on_left_canvas_configure(self, event):
+        try:
+            self.left_canvas.itemconfigure(self.left_win, width=event.width)
+        except Exception:
+            pass
+
+    def _left_wheel(self, event):
+        """Колесо мыши над левой панелью: прокрутка только если есть куда."""
+        try:
+            need = self.left_inner.winfo_reqheight() > self.left_canvas.winfo_height()
+            if not need:
+                return
+            delta = -1 if getattr(event, 'delta', 0) > 0 else 1
+            self.left_canvas.yview_scroll(delta, "units")
+        except Exception:
+            pass
+
+    def _left_wheel_on(self, event=None):
+        self.left_canvas.bind_all("<MouseWheel>", self._left_wheel)
+
+    def _left_wheel_off(self, event=None):
+        self.left_canvas.unbind_all("<MouseWheel>")
 
     def _build_editor_block(self, parent):
         box = tk.LabelFrame(parent, text=" Редактор ",
@@ -2551,6 +2862,45 @@ class App:
             font=("Segoe UI", 9, "bold"))
         self.chk_work_files.pack(side=tk.LEFT)
         self._tt(self.chk_work_files, "Включить обработку файлов внутри папок.\nБлокируется, если папки выбраны на удаление.")
+        # --- Раскладка файлов по папкам артикулов (внутри целевой папки) ---
+        self.chk_group_article = tk.Checkbutton(row_ffh,
+            text="Раскладывать файлы по папкам артикулов",
+            variable=self.file_group_article, command=self.update_editor_state)
+        self.chk_group_article.pack(side=tk.LEFT, padx=(18, 0))
+        self._tt(self.chk_group_article,
+                 "Каждый файл кладётся в подпапку с именем артикула:\n"
+                 "   <целевая папка>\\67256\\67256_pr.PNG\n"
+                 "Артикул — имя папки-источника (файл лежит в папке-артикуле)\n"
+                 "или префикс имени файла до «_» / пробела.\n"
+                 "Работает только при «В другую папку» и НЕ вместе с\n"
+                 "«Сохранять структуру подпапок» — опции взаимоисключающие.")
+        # --- Подсказка о взаимоисключающих опциях ---
+        row_ffg = tk.Frame(box_ff); row_ffg.pack(fill=tk.X, pady=(1, 0))
+        tk.Label(row_ffg, text="", width=13).pack(side=tk.LEFT)
+        self.lbl_group_explain = tk.Label(row_ffg,
+            text="Взаимоисключающие опции: «Сохранять структуру подпапок» ↔ "
+                 "«Раскладывать файлы по папкам артикулов»",
+            fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+        self.lbl_group_explain.pack(side=tk.LEFT)
+        # --- Дубликаты артикулов: копировать только артикулы с >1 файлом ---
+        row_dup = tk.Frame(box_ff); row_dup.pack(fill=tk.X, pady=(2, 0))
+        tk.Label(row_dup, text="", width=13).pack(side=tk.LEFT)
+        self.chk_duplicates_only = tk.Checkbutton(row_dup,
+            text="Копировать только дубликаты в _duplicates/",
+            variable=self.file_duplicates_only, command=self.update_editor_state)
+        self.chk_duplicates_only.pack(side=tk.LEFT)
+        self._tt(self.chk_duplicates_only,
+                 "Дубликат — артикул, у которого больше одного файла\n"
+                 "(с учётом фильтра файлов, в т.ч. по расширению).\n"
+                 "Копируются только файлы таких артикулов:\n"
+                 "   <целевая папка>\\_duplicates\\<файлы>\n"
+                 "с «Раскладывать по папкам артикулов»:\n"
+                 "   <целевая папка>\\_duplicates\\<артикул>\\<файлы>\n"
+                 "Работает только при «В другую папку» и не при «Удалить».")
+        self.lbl_duplicates_hint = tk.Label(row_dup,
+            text="67256.PNG + 67256 1.PNG → артикул 67256 (2 файла)",
+            fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+        self.lbl_duplicates_hint.pack(side=tk.LEFT, padx=(12, 0))
         row_ffw = tk.Frame(box_ff); row_ffw.pack(fill=tk.X, pady=(3, 2))
         tk.Label(row_ffw, text="Что:", width=15, anchor=tk.W).pack(side=tk.LEFT)
         self.rb_file_all = tk.Radiobutton(row_ffw, text="Все файлы",
@@ -2604,6 +2954,22 @@ class App:
                                 command=self.update_editor_state)
         rb_fs2.pack(side=tk.LEFT)
         self._tt(rb_fs2, "Добавить подстроку в конец имени файла")
+        # --- Суффикс / префикс имени файла (перед расширением, для всех форматов) ---
+        tk.Label(row_ffn, text="Суффикс:").pack(side=tk.LEFT, padx=(6, 0))
+        self.entry_file_suffix = tk.Entry(row_ffn, textvariable=self.file_suffix, width=6)
+        self.entry_file_suffix.pack(side=tk.LEFT, padx=3)
+        self._bind_entry(self.entry_file_suffix)
+        self._tt(self.entry_file_suffix,
+                 "Добавить в КОНЕЦ имени файла, перед расширением.\n"
+                 "Например:  _pr   →   67256_pr.PNG\n"
+                 "Работает для всех расширений (.PNG, .jpg, .psd …).")
+        tk.Label(row_ffn, text="Префикс:").pack(side=tk.LEFT, padx=(6, 0))
+        self.entry_file_prefix = tk.Entry(row_ffn, textvariable=self.file_prefix, width=6)
+        self.entry_file_prefix.pack(side=tk.LEFT, padx=3)
+        self._bind_entry(self.entry_file_prefix)
+        self._tt(self.entry_file_prefix,
+                 "Добавить в НАЧАЛО имени файла.\n"
+                 "Например:  new_   →   new_67256.PNG")
         row_ffnorm = tk.Frame(box_ff); row_ffnorm.pack(fill=tk.X, pady=(3, 0))
         tk.Label(row_ffnorm, text="", width=15).pack(side=tk.LEFT)
         self.chk_file_normalize = tk.Checkbutton(row_ffnorm,
@@ -2641,6 +3007,42 @@ class App:
                                          font=("Segoe UI", 8), anchor=tk.W, justify=tk.LEFT)
         self.lbl_file_explain.pack(anchor=tk.W)
 
+        # --- Подготовка изображений: изменение размера PNG/JPG ---
+        row_rz1 = tk.Frame(box_ff); row_rz1.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(row_rz1, text="", width=15).pack(side=tk.LEFT)
+        self.chk_file_resize = tk.Checkbutton(row_rz1,
+            text="Изменять размер изображений (PNG/JPG)",
+            variable=self.file_resize, command=self.update_editor_state)
+        self.chk_file_resize.pack(side=tk.LEFT)
+        self._tt(self.chk_file_resize,
+                 "Пропорции сохраняются, обрезки нет.\n"
+                 "Заданы ширина И высота — картинка вписывается в рамку,\n"
+                 "свободное место прозрачное (PNG) или белое (JPG).\n"
+                 "Задана только ширина (или только высота) — вторая\n"
+                 "сторона считается по пропорциям.")
+        self.lbl_resize_hint = tk.Label(row_rz1, text="PSD не изменяется (копируется как есть)",
+                                        fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+        self.lbl_resize_hint.pack(side=tk.LEFT, padx=(12, 0))
+        row_rz2 = tk.Frame(box_ff); row_rz2.pack(fill=tk.X, pady=(2, 0))
+        tk.Label(row_rz2, text="", width=15).pack(side=tk.LEFT)
+        tk.Label(row_rz2, text="Ширина (px):").pack(side=tk.LEFT)
+        self.entry_resize_w = tk.Entry(row_rz2, textvariable=self.file_resize_width, width=6)
+        self.entry_resize_w.pack(side=tk.LEFT, padx=(4, 10))
+        self._bind_entry(self.entry_resize_w)
+        self._tt(self.entry_resize_w,
+                 "Ширина результата в пикселях.\nПусто — размер считается по высоте.")
+        tk.Label(row_rz2, text="Высота (px):").pack(side=tk.LEFT)
+        self.entry_resize_h = tk.Entry(row_rz2, textvariable=self.file_resize_height, width=6)
+        self.entry_resize_h.pack(side=tk.LEFT, padx=(4, 10))
+        self._bind_entry(self.entry_resize_h)
+        self._tt(self.entry_resize_h,
+                 "Высота результата в пикселях.\nПусто — размер считается по ширине.")
+        tk.Label(row_rz2, text="DPI:").pack(side=tk.LEFT)
+        self.entry_resize_dpi = tk.Entry(row_rz2, textvariable=self.file_resize_dpi, width=5)
+        self.entry_resize_dpi.pack(side=tk.LEFT, padx=4)
+        self._bind_entry(self.entry_resize_dpi)
+        self._tt(self.entry_resize_dpi, "Плотность (DPI), записывается в файл. По умолчанию 72.")
+
         box_where = tk.LabelFrame(box, text=" Куда ", font=("Segoe UI", 9, "bold"),
                                   fg="#333", padx=8, pady=4)
         box_where.pack(fill=tk.X, pady=(4, 4))
@@ -2673,9 +3075,13 @@ class App:
         self.chk_date.pack(side=tk.LEFT, padx=(0, 15))
         self._tt(self.chk_date, "Обновить дату файлов до текущей:\nи «Создан», и «Изменён».\nЕсли имя не указано — только обновление даты.")
         self.chk_struct = tk.Checkbutton(row_opt, text="Сохранять структуру подпапок",
-                                         variable=self.editor_keep_structure)
+                                         variable=self.editor_keep_structure,
+                                         command=self.update_editor_state)
         self.chk_struct.pack(side=tk.LEFT)
-        self._tt(self.chk_struct, "При копировании в другую папку\nсохранять вложенность папок")
+        self._tt(self.chk_struct,
+                 "При копировании в другую папку сохранять вложенность папок.\n"
+                 "Взаимоисключающая опция с «Раскладывать файлы по папкам\n"
+                 "артикулов»: включена одна — вторая серая и снята.")
 
         row_run = tk.Frame(box); row_run.pack(fill=tk.X, pady=(6, 0))
         self.btn_apply = tk.Button(row_run, text="▶ Применить",
@@ -3115,6 +3521,9 @@ class App:
         ren_to = self.file_replace_to.get()
         add_pos = self.file_add_position.get()
         upd_date = self.editor_update_date.get()
+        # Префикс / суффикс имени файла (те же поля, что и в _process_file_item)
+        pfx = self.file_prefix.get() if hasattr(self, 'file_prefix') else ""
+        sfx = self.file_suffix.get() if hasattr(self, 'file_suffix') else ""
         if hasattr(self, 'frame_file_add_pos'):
             if not ren_from and ren_to:
                 self.frame_file_add_pos.pack(side=tk.LEFT, padx=(4, 0))
@@ -3131,6 +3540,9 @@ class App:
             want, _err = self._get_normalize_want()
             folder_sample = self._get_sample_folder_name()
             norm_full = normalize_filename(src_full, folder_sample, want)
+            if norm_full is not None and (pfx or sfx):
+                nb, ne = os.path.splitext(norm_full)
+                norm_full = f"{pfx}{nb}{sfx}{ne}"
             if norm_full is None:
                 example = (f"Пример: {src_full} → (не разбирается как "
                            f"«{folder_sample}_<номер>» — не трогаем)")
@@ -3146,15 +3558,20 @@ class App:
             self.lbl_file_explain.config(text=explain)
             return
         new_base = self._apply_rename_all(base, ren_from, ren_to, add_pos)
+        if pfx or sfx:
+            new_base = f"{pfx}{new_base}{sfx}"
         dst_full = new_base + ext
         changed = (new_base != base)
         if where == "other" and changed:
             dest_dir = self.editor_dest_path.get().strip()
             short = dest_dir.rstrip("\\/").replace("/", "\\").split("\\")[-1] if dest_dir else "dest"
-            example = f"Пример: {src_full} → ...\\{short}\\{dst_full}"
+            if self.file_group_article.get() if hasattr(self, 'file_group_article') else False:
+                example = f"Пример: {src_full} → ...\\{short}\\<артикул>\\{dst_full}"
+            else:
+                example = f"Пример: {src_full} → ...\\{short}\\{dst_full}"
         else:
             example = f"Пример: {src_full} → {dst_full}"
-        if not ren_from and not ren_to:
+        if not ren_from and not ren_to and not pfx and not sfx:
             example += "   (имя файла не изменится)"
         self.lbl_file_example.config(text=example)
         if action == "copy" and where == "same": act = "Создастся копия файла. Оригинал останется."
@@ -3163,7 +3580,7 @@ class App:
         elif action == "move" and where == "other": act = "Файл переедет в целевую папку. Оригинал исчезнет."
         else: act = ""
         if not ren_from and not ren_to:
-            name = "Имя файла не изменится."
+            name = "Имя файла не изменится." if not (pfx or sfx) else ""
             if upd_date:
                 act = "Дата файла будет обновлена."
         elif ren_from and not ren_to:
@@ -3175,6 +3592,12 @@ class App:
             name = f"Все «{ren_from}» заменятся на «{ren_to}»."
         if not changed and ren_from:
             name = f"«{ren_from}» не найдено в имени файла."
+        if pfx or sfx:
+            parts = []
+            if pfx: parts.append(f"префикс «{pfx}»")
+            if sfx: parts.append(f"суффикс «{sfx}» (перед расширением)")
+            extra = "Добавится " + " и ".join(parts) + "."
+            name = (extra + " " + name).strip()
         if where == "same" and not changed and action in ("copy", "move"):
             if upd_date:
                 act = "Имя не изменится. Копия не создастся — файл уже на месте, но дата файла будет обновлена."
@@ -3209,12 +3632,18 @@ class App:
         if files_blocked_by_delete: self.work_files.set(False)
         file_ok = self.work_files.get() and not files_blocked_by_delete
         st_ff = tk.NORMAL if file_ok else tk.DISABLED
-        norm_on = file_ok and self.file_normalize.get()
+        # Аудит конфликтов: при действии «Удалить» (файлы) переименование,
+        # суффикс/префикс, нормализация номера и ресайз не применяются —
+        # файл просто уходит в Корзину. Поля блокируются, чтобы не выглядели
+        # рабочими; радиокнопки действия/«Что» остаются активными.
+        delete_on = bool(file_ok and self.file_action.get() == 'delete')
+        st_edit = tk.DISABLED if delete_on else st_ff
+        norm_on = bool(file_ok and self.file_normalize.get() and not delete_on)
         # При включённой нормализации номера ручная замена «Заменить … на …» не используется.
-        st_ren = tk.DISABLED if norm_on else st_ff
+        st_ren = tk.DISABLED if (norm_on or delete_on) else st_ff
         for w in [self.entry_file_from, self.entry_file_to]:
             w.config(state=st_ren)
-        self.chk_file_normalize.config(state=st_ff)
+        self.chk_file_normalize.config(state=st_edit)
         self.entry_file_normalize_number.config(state=tk.NORMAL if norm_on else tk.DISABLED)
         self.btn_preview_norm.config(state=tk.NORMAL if norm_on else tk.DISABLED)
         self.rb_file_all.config(state=st_ff)
@@ -3253,6 +3682,57 @@ class App:
         st = tk.NORMAL if other else tk.DISABLED
         self.entry_dst.config(state=st)
         self.btn_dst.config(state=st)
+
+        # === Подготовка изображений: суффикс/префикс, артикулы, ресайз ===
+        self.entry_file_suffix.config(state=st_edit)
+        self.entry_file_prefix.config(state=st_edit)
+        self.chk_file_resize.config(state=st_edit)
+        resize_on = bool(file_ok and self.file_resize.get() and not delete_on)
+        st_rz = tk.NORMAL if resize_on else tk.DISABLED
+        for w in (self.entry_resize_w, self.entry_resize_h, self.entry_resize_dpi):
+            w.config(state=st_rz)
+
+        # --- Взаимоисключающие опции (автоблокировка):
+        #     «Сохранять структуру подпапок» ↔ «Раскладывать файлы по папкам
+        #     артикулов». Активна одна — вторая серая и снята; обе сняты —
+        #     обе доступны. Раскладка по артикулам, кроме того, возможна
+        #     только при «В другую папку» и не при действии «Удалить».
+        group_avail = bool(file_ok and other and not delete_on)
+        if not group_avail:
+            # Раскладка недоступна (не «В другую папку» / нет файлов / «Удалить»):
+            # галочка просто серая, значение не трогаем — вернётся при смене режима.
+            self.chk_group_article.config(state=tk.DISABLED)
+            self.chk_struct.config(state=tk.NORMAL)
+        elif self.file_group_article.get():
+            # Раскладка по артикулам включена → структура подпапок снимается и серая
+            if self.editor_keep_structure.get():
+                self.editor_keep_structure.set(False)
+            self.chk_group_article.config(state=tk.NORMAL)
+            self.chk_struct.config(state=tk.DISABLED)
+        elif self.editor_keep_structure.get():
+            # Структура подпапок включена → раскладка по артикулам снимается и серая
+            self.chk_group_article.config(state=tk.DISABLED)
+            self.chk_struct.config(state=tk.NORMAL)
+        else:
+            self.chk_group_article.config(state=tk.NORMAL)
+            self.chk_struct.config(state=tk.NORMAL)
+
+        # --- Дубликаты артикулов: только «В другую папку» и не при «Удалить» ---
+        dup_ok = bool(group_avail)
+        if not dup_ok and self.file_duplicates_only.get():
+            self.file_duplicates_only.set(False)
+        self.chk_duplicates_only.config(state=tk.NORMAL if dup_ok else tk.DISABLED)
+
+        # --- «Обновлять дату файлов» не нужна, когда всё выбранное — удаление ---
+        active_actions = []
+        if self.work_folders.get():
+            active_actions.append(self.folder_action.get())
+        if self.work_files.get():
+            active_actions.append(self.file_action.get())
+        upd_avail = any(a != 'delete' for a in active_actions)
+        if not upd_avail and self.editor_update_date.get():
+            self.editor_update_date.set(False)
+        self.chk_date.config(state=tk.NORMAL if upd_avail else tk.DISABLED)
 
         # === Логика блокировки ===
         block_reason = None
@@ -3744,6 +4224,46 @@ class App:
         if norm_err:
             messagebox.showerror("Ошибка", norm_err); return
 
+        # Подготовка изображений: суффикс/префикс имени, раскладка по артикулам, ресайз.
+        # Всё добавляемое: при пустых полях и снятых галочках поведение прежнее.
+        file_prefix = self.file_prefix.get() if self.work_files.get() else ""
+        file_suffix = self.file_suffix.get() if self.work_files.get() else ""
+        group_by_article = (bool(self.file_group_article.get())
+                            if self.work_files.get() else False)
+        if where != "other":
+            group_by_article = False   # раскладка идёт только в целевую папку (dst)
+        # Дубликаты артикулов: копировать только артикулы с >1 файлом в dst\_duplicates\
+        duplicates_only = (bool(self.file_duplicates_only.get())
+                           if self.work_files.get() else False)
+        if duplicates_only and where != "other":
+            messagebox.showerror("Ошибка",
+                "«Копировать только дубликаты в _duplicates/» работает только\n"
+                "при «В другую папку» — выберите целевую папку.")
+            return
+        if duplicates_only and file_action == 'delete':
+            messagebox.showerror("Ошибка",
+                "«Копировать только дубликаты в _duplicates/» несовместимо\n"
+                "с действием «Удалить» — файлы должны копироваться.")
+            return
+        resize_on = bool(self.file_resize.get()) if self.work_files.get() else False
+        resize_w = resize_h = 0
+        resize_dpi = 72
+        if resize_on:
+            resize_w = parse_px(self.file_resize_width.get())
+            resize_h = parse_px(self.file_resize_height.get())
+            resize_dpi = parse_px(self.file_resize_dpi.get()) or 72
+            if resize_w <= 0 and resize_h <= 0:
+                messagebox.showerror("Ошибка",
+                    "Изменение размера изображений: укажите ширину и/или высоту\n"
+                    "в пикселях (например 1024 и 1024).")
+                return
+            if not HAS_PIL:
+                messagebox.showwarning("Pillow не установлен",
+                    "Для изменения размера изображений нужна библиотека Pillow.\n\n"
+                    "Установка:  pip install Pillow\n\n"
+                    "Изменение размера будет ПРОПУЩЕНО — файлы скопируются как есть.")
+                resize_on = False
+
         # Безопасное удаление: без send2trash операция отклоняется целиком —
         # удалять в обход Корзины программа не будет.
         if (folder_action == 'delete' or file_action == 'delete') and not HAS_SEND2TRASH:
@@ -3784,7 +4304,8 @@ class App:
                                                      file_add_pos, normalize=file_normalize,
                                                      want=file_norm_want)
             not_empty_ren = True
-        if not_empty_ren and total_changes == 0 and not upd_date:
+        if (not_empty_ren and total_changes == 0 and not upd_date
+                and not file_prefix and not file_suffix):
             if not messagebox.askyesno("Ничего не изменится",
                 "Ни в одном имени не найдено указанных подстрок для замены.\n"
                 "Переименования не будет. Файлы и папки будут скопированы/перемещены\n"
@@ -3834,6 +4355,14 @@ class App:
             'skip': self.editor_skip_existing.get(),
             'upd_date': upd_date,
             'keep_struct': self.editor_keep_structure.get(),
+            'file_prefix': file_prefix,
+            'file_suffix': file_suffix,
+            'group_by_article': group_by_article,
+            'duplicates_only': duplicates_only,
+            'resize': resize_on,
+            'resize_w': resize_w,
+            'resize_h': resize_h,
+            'resize_dpi': resize_dpi,
             'src_label': ('отмеченное в скане' if self.editor_source.get() == 'scan'
                           else self.editor_manual_path.get()),
         }
@@ -3858,7 +4387,10 @@ class App:
         t0 = datetime.datetime.now()
         stat = {'files_ok': 0, 'folders_ok': 0, 'errors': 0, 'deleted': 0,
                 'not_renamed': 0, 'skipped_no_match': 0, 'skipped_no_number': 0,
-                'skipped_exists': 0, 'skipped_same': 0}
+                'skipped_exists': 0, 'skipped_same': 0,
+                'resize_png': 0, 'resize_jpg': 0, 'resize_padded': 0,
+                'resize_psd': 0, 'resize_failed': 0,
+                'dup_files': 0}
         q = self.log_queue
 
         # Значения tkinter-переменных уже сняты в start_editor() (главный поток).
@@ -3881,6 +4413,32 @@ class App:
         upd_date = params['upd_date']
         keep_struct = params['keep_struct']
         src_label = params['src_label']
+        # Подготовка изображений — всё добавляемое, старые params без этих
+        # ключей работают как раньше (значения по умолчанию = «выключено»).
+        file_prefix = params.get('file_prefix', '')
+        file_suffix = params.get('file_suffix', '')
+        group_by_article = bool(params.get('group_by_article', False))
+        resize_on = bool(params.get('resize', False))
+        resize_w = params.get('resize_w', 0) or 0
+        resize_h = params.get('resize_h', 0) or 0
+        resize_dpi = params.get('resize_dpi', 72) or 72
+        duplicates_only = bool(params.get('duplicates_only', False))
+
+        # --- ДУБЛИКАТЫ АРТИКУЛОВ ------------------------------------------------
+        # Артикул — то же имя, что и для раскладки по папкам артикулов
+        # (article_folder_name). Файлы считаются с учётом фильтра файлов, если
+        # он задан (в т.ч. фильтра по расширению). Артикул с > 1 файлом —
+        # дубликат; при «Копировать только дубликаты» берутся только его файлы.
+        dup_pass = bool(work_files and not (work_folders and folder_action == 'delete'))
+        dup_articles = {}
+        dup_label = ext_filter_label((filters or {}).get('exts'))
+        if dup_pass:
+            def _dup_accept(path):
+                if file_filter_mode == 'filtered' and filters:
+                    return self._file_matches_filters(path, filters)
+                return True
+            dup_articles = find_duplicate_articles(
+                collect_article_files(source_items, _dup_accept))
 
         journal = {'timestamp': t0.strftime('%Y-%m-%d %H:%M:%S'),
                    'action': 'mixed', 'files': [], 'folders': [], 'deleted': []}
@@ -3896,6 +4454,21 @@ class App:
             else: sel = f"только номер {str(norm_want).zfill(2)}"
             q.put(("edit", f"Файлы: НОРМАЛИЗАЦИЯ НОМЕРА (_1 → _01, _001 → _01, "
                            f"вариант _02_2 сохраняется) — {sel}"))
+        if work_files and file_action != 'delete' and (file_prefix or file_suffix):
+            q.put(("edit", f"Имя файла: префикс «{file_prefix}», суффикс «{file_suffix}»"))
+        if work_files and file_action != 'delete' and group_by_article:
+            q.put(("edit", "Раскладка по папкам артикулов: ВКЛ (dst\\<артикул>\\<файл>)"))
+        if work_files and file_action != 'delete' and resize_on:
+            q.put(("edit", f"Изменение размера: ВКЛ (ширина {resize_w or '—'}, "
+                           f"высота {resize_h or '—'}, DPI {resize_dpi}); "
+                           f"PSD не изменяется"))
+        if dup_pass:
+            q.put(("edit", duplicates_log_line(dup_articles, dup_label)))
+        if dup_pass and duplicates_only:
+            q.put(("edit",
+                   "Копировать ТОЛЬКО дубликаты: ВКЛ → "
+                   + os.path.join(dst, DUPLICATES_DIRNAME)
+                   + ("\\<артикул>" if group_by_article else "")))
         q.put(("edit", f"Всего записей: {len(source_items)}"))
         q.put(("edit", ""))
 
@@ -3906,6 +4479,10 @@ class App:
                     src_file = os.path.join(rec['folder_abs'], fname)
                     if not os.path.isfile(src_file): continue
                     if file_filter_mode == 'filtered' and not self._file_matches_filters(src_file, filters):
+                        continue
+                    if duplicates_only and article_folder_name(
+                            rec['folder_abs'], fname,
+                            rec.get('folder_rel', '')) not in dup_articles:
                         continue
                     total_ops += 1
             if work_folders: total_ops += 1
@@ -3959,6 +4536,12 @@ class App:
                         if file_filter_mode == 'filtered' and not self._file_matches_filters(src_file, filters):
                             continue
                         filtered.append(fname)
+                    if duplicates_only:
+                        # «Копировать только дубликаты»: оставляем файлы артикулов
+                        # с > 1 файлом (артикул — как в раскладке по папкам).
+                        filtered = [fn for fn in filtered
+                                    if article_folder_name(src_folder, fn, rel_folder)
+                                    in dup_articles]
                     if filtered:
                         if use_pool and len(filtered) > 1:
                             futs = [ex.submit(self._process_file_item,
@@ -3966,7 +4549,12 @@ class App:
                                               file_action, file_ren_from, file_ren_to, file_add_pos,
                                               where, dst, skip, upd_date, keep_struct,
                                               journal, stat, lock,
-                                              normalize, norm_want)
+                                              normalize, norm_want,
+                                              group_by_article=group_by_article,
+                                              file_prefix=file_prefix, file_suffix=file_suffix,
+                                              resize=resize_on, resize_w=resize_w,
+                                              resize_h=resize_h, resize_dpi=resize_dpi,
+                                              to_duplicates=duplicates_only)
                                     for fn in filtered]
                             for _ in as_completed(futs):
                                 with lock:
@@ -3981,7 +4569,12 @@ class App:
                                                         file_action, file_ren_from, file_ren_to, file_add_pos,
                                                         where, dst, skip, upd_date, keep_struct,
                                                         journal, stat, None,
-                                                        normalize, norm_want)
+                                                        normalize, norm_want,
+                                                        group_by_article=group_by_article,
+                                                        file_prefix=file_prefix, file_suffix=file_suffix,
+                                                        resize=resize_on, resize_w=resize_w,
+                                                        resize_h=resize_h, resize_dpi=resize_dpi,
+                                                        to_duplicates=duplicates_only)
                                 done += 1
                                 if done % 10 == 0 or done == total_ops:
                                     q.put(("PROGRESS", (done, total_ops)))
@@ -4034,6 +4627,19 @@ class App:
             q.put(("edit", f"  • уже существует в целевой папке: {stat['skipped_exists']}"))
         if stat['skipped_same'] > 0:
             q.put(("edit", f"  • имя не изменилось, В ту же папку: {stat['skipped_same']}"))
+        if resize_on:
+            q.put(("edit",
+                   f"Изменение размера: PNG {stat['resize_png']} шт., "
+                   f"JPG {stat['resize_jpg']} шт., вписано с полями "
+                   f"{stat['resize_padded']} шт., PSD пропущено "
+                   f"{stat['resize_psd']} шт."))
+            if stat['resize_failed'] > 0:
+                q.put(("edit", f"  • не удалось изменить размер (скопированы как есть): "
+                               f"{stat['resize_failed']}"))
+        if dup_pass and duplicates_only:
+            q.put(("edit", f"Дубликаты: {len(dup_articles)} артикулов, "
+                           f"{stat['dup_files']} файлов скопировано в "
+                           f"{DUPLICATES_DIRNAME}/"))
         q.put(("edit", "=" * 55))
 
         total_ok = stat['files_ok'] + stat['folders_ok']
@@ -4245,11 +4851,73 @@ class App:
             try: os.rmdir(dirpath)
             except OSError: pass
 
+    @staticmethod
+    def _resize_note(res):
+        """Хвост строки лога про изменение размера ('' — ресайза не было)."""
+        if not res or not res.get('ok'):
+            return ""
+        if res.get('skipped'):
+            return "  ·  PSD не изменяется — скопирован как есть"
+        ow, oh = res.get('orig', (0, 0))
+        nw, nh = res.get('size', (0, 0))
+        kind = 'PNG' if res.get('kind') == 'png' else 'JPG'
+        tail = ", с полями" if res.get('padded') else ""
+        return f"  ·  {kind} {ow}×{oh} → {nw}×{nh}{tail}"
+
+    def _write_target_file(self, src_file, target_file, fname, ext, action,
+                           resize=False, resize_w=0, resize_h=0, resize_dpi=72,
+                           inc=None, q=None):
+        """Положить файл в target_file: обычное копирование/перенос или ресайз.
+
+        При resize=True:
+          * .png/.jpg/.jpeg — размер меняется через Pillow (resize_image_file),
+            пропорции сохраняются, обрезки нет; при «move» исходник удаляется;
+          * .psd — НЕ изменяется, копируется как есть (учитывается в статистике);
+          * прочие расширения — как есть;
+          * ошибка Pillow — предупреждение с именем файла, файл копируется как есть.
+        Возвращает словарь результата ресайза (или None, если ресайза не было).
+        """
+        ext_l = (ext or '').lower()
+
+        def plain():
+            if action == 'move': shutil.move(src_file, target_file)
+            else: shutil.copy(src_file, target_file)
+
+        if not resize:
+            plain()
+            return None
+        if ext_l in PSD_EXTS:
+            if inc: inc('resize_psd')
+            plain()
+            return {'ok': True, 'kind': 'psd', 'skipped': True}
+        if ext_l in RESIZE_EXTS:
+            res = resize_image_file(src_file, target_file, resize_w, resize_h, resize_dpi)
+            if res.get('ok'):
+                if action == 'move':
+                    try: os.remove(src_file)
+                    except OSError: pass
+                if inc:
+                    inc('resize_png' if res.get('kind') == 'png' else 'resize_jpg')
+                    if res.get('padded'): inc('resize_padded')
+                return res
+            # Ошибка Pillow — предупреждение с именем файла, но файл не теряем.
+            if inc: inc('resize_failed')
+            if q:
+                q.put(("edit", f"[!] Не удалось изменить размер {fname}: "
+                               f"{res.get('error')} — файл скопирован как есть"))
+            plain()
+            return res
+        plain()
+        return None
+
     def _process_file_item(self, src_folder, rel_folder, fname,
                            action, ren_from, ren_to, add_pos,
                            where, dst, skip, upd_date, keep_struct,
                            journal, stat, lock,
-                           normalize=False, norm_want=None):
+                           normalize=False, norm_want=None,
+                           group_by_article=False, file_prefix="", file_suffix="",
+                           resize=False, resize_w=0, resize_h=0, resize_dpi=72,
+                           to_duplicates=False):
         q = self.log_queue
         src_file = os.path.join(src_folder, fname)
         base, ext = os.path.splitext(fname)
@@ -4265,6 +4933,13 @@ class App:
                 new_base = os.path.splitext(new_name)[0]
         else:
             new_base = self._build_new_base(base, ren_from, ren_to, add_pos)
+            new_name = new_base + ext
+
+        # Префикс и суффикс — отдельные поля редактора: prefix + stem + suffix + ext
+        # (суффикс ВСЕГДА перед расширением, работает для всех форматов: .PNG, .jpg, .psd …).
+        # Применяются ПОСЛЕ замены подстроки / нормализации номера.
+        if file_prefix or file_suffix:
+            new_base = f"{file_prefix}{new_base}{file_suffix}"
             new_name = new_base + ext
 
         def inc(key, delta=1):
@@ -4324,8 +4999,9 @@ class App:
                     inc('skipped_exists')
                     q.put(("edit", f"[~] Пропущен файл: {fname} — «{new_name}» уже существует"))
                     return
-                if action == 'move': shutil.move(src_file, target_file)
-                else: shutil.copy(src_file, target_file)
+                res = self._write_target_file(src_file, target_file, fname, ext, action,
+                                              resize, resize_w, resize_h, resize_dpi,
+                                              inc, q)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
@@ -4334,9 +5010,23 @@ class App:
                     with lock: journal['files'].append({'from': src_file, 'to': target_file})
                 else:
                     journal['files'].append({'from': src_file, 'to': target_file})
-                q.put(("edit", f"[+] Файл: {fname} → {new_name}"))
+                q.put(("edit", f"[+] Файл: {fname} → {new_name}{self._resize_note(res)}"))
             else:
-                if keep_struct:
+                if to_duplicates:
+                    # «Копировать только дубликаты»: dst\_duplicates\<новое имя>,
+                    # а с раскладкой по артикулам — dst\_duplicates\<артикул>\<новое имя>.
+                    dup_dir = os.path.join(dst, DUPLICATES_DIRNAME)
+                    if group_by_article:
+                        art = article_folder_name(src_folder, fname, rel_folder)
+                        target_file = os.path.join(dup_dir, art, new_name)
+                    else:
+                        target_file = os.path.join(dup_dir, new_name)
+                elif group_by_article:
+                    # Раскладка по папкам артикулов: dst\<артикул>\<новое имя>
+                    # (папка артикула создаётся автоматически, см. makedirs ниже).
+                    art = article_folder_name(src_folder, fname, rel_folder)
+                    target_file = os.path.join(dst, art, new_name)
+                elif keep_struct:
                     target_file = os.path.join(dst, rel_folder if rel_folder not in ("", ".") else "", new_name)
                 else:
                     target_file = os.path.join(dst, new_name)
@@ -4345,18 +5035,20 @@ class App:
                     inc('skipped_exists')
                     q.put(("edit", f"[~] Пропущен файл: {fname} — «{target_file}» уже существует"))
                     return
-                if action == 'move': shutil.move(src_file, target_file)
-                else: shutil.copy(src_file, target_file)
+                res = self._write_target_file(src_file, target_file, fname, ext, action,
+                                              resize, resize_w, resize_h, resize_dpi,
+                                              inc, q)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
                 inc('files_ok')
+                if to_duplicates: inc('dup_files')
                 if new_name == fname: inc('not_renamed')
                 if lock:
                     with lock: journal['files'].append({'from': src_file, 'to': target_file})
                 else:
                     journal['files'].append({'from': src_file, 'to': target_file})
-                q.put(("edit", f"[+] Файл: {fname} → {target_file}"))
+                q.put(("edit", f"[+] Файл: {fname} → {target_file}{self._resize_note(res)}"))
         except Exception as e:
             inc('errors')
             q.put(("edit", f"[!] ОШИБКА файла {fname}: {e}"))

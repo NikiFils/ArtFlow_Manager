@@ -26,6 +26,11 @@ if not os.path.exists(ICON):
 
 # tkinter импортируется внутри LauncherWindow.__init__ (ленивая загрузка),
 # поэтому его надёжнее указать явно.
+#
+# Pillow (PIL) в лончер НЕ упаковывается намеренно: сам лончер его не
+# импортирует — он только ставит пакеты (список читается из
+# REQUIRED_PACKAGES / FALLBACK_PACKAGES). В приложении PIL упакован —
+# см. OPTIONAL_LIBS в «ArtFlow Manager.spec».
 hiddenimports = ['tkinter']
 
 a = Analysis(

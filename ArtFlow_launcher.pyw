@@ -129,6 +129,9 @@ FALLBACK_PACKAGES = [
     ("send2trash", "send2trash", "Удаление в Корзину", True),
     ("openpyxl", "openpyxl", "Excel (.xlsx)", True),
     ("docx", "python-docx", "Word (.docx)", True),
+    # Pillow — необязательная (False): нужна только для изменения размера
+    # изображений PNG/JPG. Без неё приложение запускается.
+    ("PIL", "Pillow", "Изменение размера изображений (PNG/JPG)", False),
 ]
 
 # Соответствие «имя пакета в pip» → «имя модуля для import».
@@ -137,6 +140,8 @@ PIP_TO_IMPORT = {
     "docx": "docx",
     "send2trash": "send2trash",
     "openpyxl": "openpyxl",
+    "pillow": "PIL",
+    "pil": "PIL",
 }
 # Пакеты, без которых приложение не запускается вовсе (фолбэк через
 # requirements.txt). В ArtFlow Manager обязательны все три.

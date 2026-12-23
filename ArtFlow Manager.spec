@@ -10,7 +10,8 @@
 # Опциональные библиотеки упаковываются внутрь .exe. Если какая-то из них
 # не установлена в сборочном окружении, сборка не падает — библиотека просто
 # не попадает в архив (программа умеет работать без неё, см. флаги
-# HAS_SEND2TRASH / HAS_OPENPYXL / HAS_DOCX в ArtFlow_Manager.py).
+# HAS_SEND2TRASH / HAS_OPENPYXL / HAS_DOCX / HAS_PIL в ArtFlow_Manager.py).
+# PIL (Pillow) нужен для «Изменять размер изображений (PNG/JPG)».
 #
 # Практика из _exe/build перенесена сюда: collect_all() в try/except,
 # console=False, upx=False (UPX ломает подпись и провоцирует ложные
@@ -35,8 +36,9 @@ datas = []
 binaries = []
 hiddenimports = []
 
-# Модульные имена библиотек (python-docx импортируется как 'docx')
-OPTIONAL_LIBS = ['send2trash', 'openpyxl', 'docx']
+# Модульные имена библиотек (python-docx импортируется как 'docx',
+# Pillow — как 'PIL')
+OPTIONAL_LIBS = ['send2trash', 'openpyxl', 'docx', 'PIL']
 
 hiddenimports += OPTIONAL_LIBS
 
