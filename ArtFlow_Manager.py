@@ -543,6 +543,8 @@ DEFAULT_SCAN = {
     'ext_choice': EXT_ALL, 'custom_ext': '.jpg, .png', 'exts': None,
     'use_list': False, 'list_articles': [], 'list_match': 'exact',
     'mask_normalize': True,
+    # Что искать: 'folders' (как раньше) | 'files' (по списку артикулов) | 'both'
+    'scan_target': 'folders',
     'article_list_settings': dict(DEFAULT_ARTICLE_LIST_SETTINGS),
 }
 
@@ -553,6 +555,8 @@ DEFAULT_GENERAL = {
 }
 
 LIST_CONTAINS_WARN_LIMIT = 500
+# Сколько путей найденных файлов печатать в логе скана (режим «Искать файлы»)
+SCAN_FILE_LIST_LIMIT = 200
 
 # Границы разумного диапазона дат
 DATE_MIN_YEAR = 1900
@@ -691,6 +695,52 @@ def article_folder_name(src_folder, fname, rel_folder=""):
     return folder or "_"
 
 
+# ---------- РЕЖИМ СКАНА «ИСКАТЬ ФАЙЛЫ» ----------
+# Что искать при сканировании: папки (как раньше), файлы по списку артикулов
+# или и то, и другое. Ключ settings.json: scan_settings.scan_target.
+SCAN_TARGET_FOLDERS = 'folders'
+SCAN_TARGET_FILES = 'files'
+SCAN_TARGET_BOTH = 'both'
+SCAN_TARGET_LABELS = {'folders': 'папки', 'files': 'файлы', 'both': 'папки и файлы'}
+
+
+def normalize_scan_target(value):
+    """'folders' | 'files' | 'both'; всё прочее (старые settings.json) → 'folders'."""
+    v = str(value or '').strip().lower()
+    return v if v in SCAN_TARGET_LABELS else SCAN_TARGET_FOLDERS
+
+
+def file_article(fname, folder_abs=""):
+    """Артикул файла для режима «Искать файлы».
+
+    Префикс имени до первого «_» или пробела:
+        67256.PNG → «67256», 67256 1.PNG → «67256», 67256_pr.jpg → «67256».
+    Если префикса нет (имя начинается с «_» или пробела) — имя папки-источника,
+    иначе «_».
+    """
+    stem = os.path.splitext(fname)[0]
+    prefix = ARTICLE_SPLIT_RE.split(stem, 1)[0].strip()
+    if prefix:
+        return prefix
+    folder = os.path.basename(os.path.normpath(folder_abs)) if folder_abs else ""
+    return folder or "_"
+
+
+def article_matches_list(name, list_articles, list_match='exact'):
+    """Сверить артикул со списком артикулов (как папки в _scan_worker).
+
+    exact    — точное совпадение без учёта регистра;
+    contains — артикул из списка входит в имя.
+    Пустой список — совпадение (фильтр не действует).
+    """
+    if not list_articles:
+        return True
+    n = str(name).lower()
+    if list_match == 'exact':
+        return n in {str(a).lower() for a in list_articles}
+    return any(str(a).lower() in n for a in list_articles)
+
+
 # ---------- ДУБЛИКАТЫ АРТИКУЛОВ ----------
 # Артикул — дубликат, если у него больше одного файла (после фильтра файлов,
 # если он задан: в т.ч. фильтра по расширению). Галочка «Копировать только
@@ -761,6 +811,377 @@ def duplicates_log_line(dups, label="без фильтра", limit=25):
             break
         parts.append(f"{art} ({len(items)} {files_word(len(items))})")
     return head + " (список: " + ", ".join(parts) + ")"
+
+
+# ---------- ОБНУЛЕНИЕ ИМЁН (до артикула) ----------
+# Опция «Обнулить имя до артикула»: из имени файла убираются все хвосты,
+# остаётся материнский артикул:  67256_1.PNG → 67256.PNG,  67256_pr.PNG → 67256.PNG.
+# Если новое имя уже занято (или файл уже материнский) — файл пропускается:
+# НИКОГДА не перезаписываем и не добавляем «_2».
+def zero_name_target(fname, article):
+    """Имя «до артикула»: <артикул><расширение> (67256_1.PNG → 67256.PNG)."""
+    _stem, ext = os.path.splitext(str(fname or ""))
+    return f"{article}{ext}"
+
+
+def is_maternal_name(fname, article):
+    """True, если имя файла уже равно <артикул><расширение>."""
+    return os.path.splitext(str(fname or ""))[0].lower() == str(article or "").lower()
+
+
+def build_zero_conflict_map(groups):
+    """Карта конфликтов «Обнулить имя до артикула».
+
+    groups — {артикул: [{'fname': …, 'path': …, 'rec': …}, …]} (collect_article_files).
+    Возвращает {артикул: [имена файлов]} — только артикулы, где на одно имя
+    (<артикул><расширение>) претендует больше одного файла. Порядок артикулов
+    сохраняется, имена внутри артикула отсортированы.
+    """
+    conflicts = {}
+    for art, items in (groups or {}).items():
+        names = sorted(str(it.get('fname', '')) for it in (items or []))
+        if len(names) > 1:
+            conflicts[art] = names
+    return conflicts
+
+
+def zero_conflict_lines(conflicts, limit=20):
+    """Строки окна «Обнуление имён — карта конфликтов».
+
+        Найдено 2 артикулов с конфликтами (5 файлов).
+          67256 — 3 файла (67256.PNG, 67256_1.PNG, 67256_pr.PNG) → будет пропущено 2
+          67257 — 2 файла (67257.PNG, 67257_1.PNG) → будет пропущено 1
+    Конфликтов нет → «Конфликтов нет. Все файлы будут обнулены».
+    """
+    conflicts = conflicts or {}
+    if not conflicts:
+        return ["Конфликтов нет. Все файлы будут обнулены."]
+    total = sum(len(v) for v in conflicts.values())
+    lines = [f"Найдено {len(conflicts)} артикулов с конфликтами "
+             f"({total} {files_word(total)})."]
+    for i, (art, names) in enumerate(conflicts.items()):
+        if i >= limit:
+            lines.append(f"  … ещё {len(conflicts) - limit} артикулов")
+            break
+        lines.append(f"  {art} — {len(names)} {files_word(len(names))} "
+                     f"({', '.join(names)}) → будет пропущено {len(names) - 1}")
+    return lines
+
+
+# ---------- ДУБЛИРОВАНИЕ ФАЙЛА С СУФФИКСАМИ / ПРЕФИКСОМ ----------
+# Опция «Дублировать файл с суффиксами/префиксами»: для каждого файла создаются
+# копии с указанными суффиксами (содержимое одинаковое):
+#   суффиксы «_01, _pr», префикс «new_»  →  new_67246_01.png, new_67246_pr.png
+def parse_variant_suffixes(raw):
+    """' _01, _pr , ,' → ['_01', '_pr'] — список суффиксов из поля ввода."""
+    out = []
+    for part in str(raw or '').replace(';', ',').split(','):
+        s = part.strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def variant_name(prefix, stem, suffix, ext):
+    """Имя копии-варианта: <префикс><имя><суффикс><расширение>."""
+    return f"{prefix or ''}{stem}{suffix or ''}{ext}"
+
+
+# ---------- СТРУКТУРА ОТЧЁТА РЕДАКТОРА (группы, CSV, «Дальнейшее действие») ----------
+# Отчёт редактора собирается в СТРУКТУРУ (список групп по факту операции):
+# из неё генерируется текст отчёта, из неё же строится окно «Результаты
+# операции. Дальнейшее действие» и файл CSV. Группы определяются по факту —
+# чего в операции не было, той группы в структуре нет.
+REPORT_LINE_WIDTH = 110                 # ширина строки отчёта (перенос длинных путей)
+REPORT_CSV_HEADER = ("группа", "артикул", "файл", "действие", "размер/ошибка")
+REPORT_GROUP_TITLES = {
+    'duplicates': 'Дубликаты',
+    'pr': 'Файлы _pr',
+    'single': 'Одиночные',
+    'zero': 'Обнуление имён',
+    'errors': 'Ошибки',
+}
+REPORT_GROUP_TAGS = {                   # тег подсветки в ScrolledText
+    'duplicates': 'duplicate',
+    'pr': 'duplicate',
+    'single': 'success',
+    'zero': 'success',
+    'errors': 'error',
+}
+LOG_TAG_STYLES = {                      # цвета подсветки журналов
+    'error': {'foreground': '#b91c1c'},                       # красный
+    'success': {'foreground': '#15803d'},                     # зелёный
+    'duplicate': {'foreground': '#7a5a00', 'background': '#fff3c4'},  # жёлтый
+}
+PR_NAME_RE = re.compile(r'_pr$', re.IGNORECASE)
+
+
+def is_pr_file(fname):
+    """True для файлов с суффиксом _pr (имя без расширения кончается на _pr)."""
+    return bool(PR_NAME_RE.search(os.path.splitext(str(fname or ""))[0]))
+
+
+def file_size_or_none(path):
+    """Размер файла в байтах или None, если файл недоступен."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def action_label(action, where='other'):
+    """Подпись действия для отчёта/CSV: копировать | переместить | переименовать | удалить."""
+    if action == 'delete':
+        return 'удалить'
+    if where == 'same':
+        return 'переименовать'
+    return 'копировать' if action == 'copy' else 'переместить'
+
+
+def make_report_entry(article, fname, action, target="", size=None, error=""):
+    """Одна строка факта операции для структуры отчёта."""
+    return {'article': str(article or "_"), 'file': str(fname or ""),
+            'action': str(action or ""), 'target': target or "",
+            'size': size, 'error': str(error or "")}
+
+
+def build_editor_report(entries, zero_stats=None):
+    """Собрать структуру отчёта из фактов операции (entries — make_report_entry()).
+
+    Группы (по факту):
+      duplicates — артикул, у которого больше одного файла;
+      pr         — файлы с суффиксом _pr;
+      single     — артикул ровно с одним файлом;
+      zero       — итог «Обнулить имя до артикула» (только если опция была включена):
+                   {'renamed': X, 'conflict': Y, 'same': Z} — группа-текст без файлов;
+      errors     — файлы с ошибкой.
+    Пустых групп в структуре нет: чего не было — того нет.
+    """
+    entries = list(entries or [])
+    ok = [e for e in entries if not e.get('error')]
+    errors = [e for e in entries if e.get('error')]
+    by_article = {}
+    for e in ok:
+        by_article.setdefault(e.get('article', '_'), []).append(e)
+
+    def _group(key, items):
+        return {'key': key, 'title': REPORT_GROUP_TITLES[key],
+                'tag': REPORT_GROUP_TAGS[key], 'items': list(items)}
+
+    groups = []
+    dup = [e for e in ok if len(by_article.get(e.get('article', '_'), [])) > 1]
+    if dup:
+        groups.append(_group('duplicates', dup))
+    pr = [e for e in ok if is_pr_file(e.get('file', ''))]
+    if pr:
+        groups.append(_group('pr', pr))
+    single = [e for e in ok if len(by_article.get(e.get('article', '_'), [])) == 1]
+    if single:
+        groups.append(_group('single', single))
+    if zero_stats:
+        z_ren = int(zero_stats.get('renamed', 0) or 0)
+        z_con = int(zero_stats.get('conflict', 0) or 0)
+        z_same = int(zero_stats.get('same', 0) or 0)
+        if z_ren or z_con or z_same:
+            # Группа-итог: файлов-«items» у неё нет, только текстовый блок.
+            groups.append({'key': 'zero', 'title': REPORT_GROUP_TITLES['zero'],
+                           'tag': REPORT_GROUP_TAGS['zero'], 'items': [],
+                           'lines': ['ОБНУЛЕНИЕ ИМЁН',
+                                     f'Переименовано: {z_ren}',
+                                     f'Пропущено (конфликт): {z_con}',
+                                     f'Уже материнские: {z_same}']})
+    if errors:
+        groups.append(_group('errors', errors))
+    return {'groups': groups, 'entries': entries, 'articles': len(by_article),
+            'files': len(ok), 'errors': len(errors), 'interrupted': False}
+
+
+def wrap_report_line(text, width=REPORT_LINE_WIDTH, indent="    "):
+    """Перенести длинную строку (пути) на несколько строк не шире width.
+
+    Режется по границам «\\», «/», запятой, точки с запятой или пробела;
+    продолжение получает отступ indent. Короткая строка не меняется.
+    """
+    text = str(text)
+    if width <= 0 or len(text) <= width:
+        return [text]
+    out, rest, first = [], text, True
+    while len(rest) > width:
+        limit = max(10, width - (0 if first else len(indent)))
+        cut = -1
+        for sep in ('\\', '/', ',', ';', ' '):
+            pos = rest.rfind(sep, 0, limit)
+            if pos > 0:
+                cut = pos + 1
+                break
+        if cut <= 0:
+            cut = limit
+        out.append(("" if first else indent) + rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+        first = False
+    if rest:
+        out.append(("" if first else indent) + rest)
+    return out
+
+
+def report_group_lines(items, limit=200):
+    """Строки группы: одна строка на артикул, файлы в скобках.
+
+        67256 (67256.PNG, 67256 1.PNG, 67256_pr.PNG)
+    """
+    order, files = [], {}
+    for e in items or []:
+        art = e.get('article', '')
+        if art not in files:
+            files[art] = []
+            order.append(art)
+        files[art].append(e.get('file', ''))
+    for art in files:
+        files[art].sort()                      # порядок файлов в строке — стабильный
+    out = [f"  {art} ({', '.join(files[art])})" for art in order[:limit]]
+    if len(order) > limit:
+        out.append(f"  … ещё {len(order) - limit} артикулов")
+    return out
+
+
+def report_structure_lines(structure, width=REPORT_LINE_WIDTH):
+    """Текст отчёта из структуры: список пар (строка, тег подсветки).
+
+    Строки длиннее width переносятся (wrap_report_line) — «простыни вширь» нет.
+    Пустая структура / нет групп → пустой список.
+    """
+    groups = (structure or {}).get('groups') or []
+    if not groups:
+        return []
+    lines = [(f"РЕЗУЛЬТАТЫ ОПЕРАЦИИ — групп: {len(groups)}, "
+              f"артикулов: {structure.get('articles', 0)}, "
+              f"файлов: {structure.get('files', 0)}", None)]
+    for g in groups:
+        tag = g.get('tag') or REPORT_GROUP_TAGS.get(g.get('key'))
+        items = g.get('items') or []
+        if g.get('lines'):
+            # Группа-итог (например, «Обнуление имён») — готовый текст, без файлов.
+            for ln in g['lines']:
+                lines.extend((w, tag) for w in wrap_report_line(ln, width))
+            continue
+        if g.get('key') == 'errors':
+            lines.append((f"{g.get('title')}: {len(items)}", tag))
+            for e in items[:200]:
+                text = f"  [!] {e.get('file', '')} — {e.get('error', '')}"
+                lines.extend((ln, tag) for ln in wrap_report_line(text, width))
+        else:
+            n_art = len({e.get('article', '') for e in items})
+            lines.append((f"{g.get('title')} ({n_art} арт., "
+                          f"{len(items)} {files_word(len(items))}):", tag))
+            for ln in report_group_lines(items):
+                lines.extend((w, tag) for w in wrap_report_line(ln, width))
+    return lines
+
+
+def write_report_csv(structure, path):
+    """Сохранить структуру отчёта в CSV. Возвращает число строк данных.
+
+    Колонки: группа, артикул, файл, действие, размер/ошибка.
+    Кодировка utf-8-sig (Excel видит русский текст), разделитель — запятая.
+    """
+    rows = 0
+    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(list(REPORT_CSV_HEADER))
+        for g in (structure or {}).get('groups') or []:
+            title = g.get('title') or g.get('key') or ''
+            for e in g.get('items') or []:
+                if e.get('error'):
+                    detail = f"ошибка: {e['error']}"
+                elif e.get('size') is not None:
+                    detail = f"{e['size']} байт"
+                else:
+                    detail = ""
+                w.writerow([title, e.get('article', ''), e.get('file', ''),
+                            e.get('action', ''), detail])
+                rows += 1
+    return rows
+
+
+def unique_path(path):
+    """Свободное имя: «f.png» → «f (2).png», если файл уже существует."""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 2
+    while os.path.exists(f"{base} ({i}){ext}"):
+        i += 1
+    return f"{base} ({i}){ext}"
+
+
+def apply_group_action(items, action, dst_dir=None):
+    """«Дальнейшее действие» над файлами группы (целевые пути операции).
+
+    action: 'copy'   — скопировать файлы в dst_dir;
+            'move'   — переместить файлы в dst_dir;
+            'delete' — удалить в Корзину (send2trash);
+            'leave'  — ничего не делать.
+    Возвращает (done, errors) — сколько сделано и список текстов ошибок.
+    """
+    done, errors = 0, []
+    if action == 'leave':
+        return done, errors
+    targets, seen = [], set()
+    for it in items or []:
+        p = it.get('target') or ''
+        if p and p not in seen:
+            seen.add(p)
+            targets.append(p)
+    if action in ('copy', 'move'):
+        if not dst_dir:
+            return 0, ["не указана папка назначения"]
+        try:
+            os.makedirs(dst_dir, exist_ok=True)
+        except Exception as e:
+            return 0, [f"не удалось создать папку {dst_dir}: {e}"]
+    for p in targets:
+        try:
+            if not os.path.exists(p):
+                errors.append(f"нет файла: {p}")
+                continue
+            if action == 'copy':
+                shutil.copy2(p, unique_path(os.path.join(dst_dir, os.path.basename(p))))
+                done += 1
+            elif action == 'move':
+                shutil.move(p, unique_path(os.path.join(dst_dir, os.path.basename(p))))
+                done += 1
+            elif action == 'delete':
+                if not HAS_SEND2TRASH:
+                    errors.append(f"удаление в Корзину недоступно (нет send2trash): {p}")
+                    continue
+                send2trash(p)
+                done += 1
+            else:
+                errors.append(f"неизвестное действие: {action}")
+                break
+        except Exception as e:
+            errors.append(f"{os.path.basename(p)}: {e}")
+    return done, errors
+
+
+def log_line_tag(text):
+    """Тег подсветки строки журнала: 'error' | 'success' | 'duplicate' | None."""
+    t = str(text or '').strip()
+    if not t:
+        return None
+    low = t.lower()
+    if t.startswith('[!]'):
+        return 'error'
+    m = re.match(r'^ошибок:\s*(\d+)', low)
+    if m:
+        return 'error' if int(m.group(1)) > 0 else None
+    if 'дубликат' in low:
+        return 'duplicate'
+    if t.startswith(('[+]', '[✓]', '[↶]')) or low.startswith('готово. успешно'):
+        return 'success'
+    if 'ошибка' in low or 'не удалось' in low:
+        return 'error'
+    return None
 
 
 def parse_px(value):
@@ -1329,6 +1750,20 @@ ArtFlow Manager — краткое руководство
   Где они ЕСТЬ    — показывать папки, где найден шаблон.
   Где их НЕТ      — показывать папки БЕЗ шаблона.
 
+Что искать (настройки скана, блок «Искать:»)
+  Папки (по шаблону, как раньше) — обычный скан по шаблону.
+  Файлы (по списку артикулов) — в папке и подпапках обходятся ВСЕ
+    файлы; артикул файла — префикс имени до первого «_» или пробела:
+    67256.PNG → 67256, 67256 1.PNG → 67256, 67256_pr.jpg → 67256.
+    Файл попадает в результат, если его артикул есть в списке
+    (галочка «Использовать фильтр по списку артикулов»); шаблон
+    поиска в этом режиме не применяется, расширения — применяются.
+  Папки и файлы — папки по шаблону ПЛЮС файлы по списку артикулов
+    (файлы добавляются для папок, не попавших в результат как папки).
+  В отчёте скана выводится «Найдено файлов: N» и список файлов.
+  Выбор хранится в settings.json: scan_settings.scan_target
+  ('folders' | 'files' | 'both', по умолчанию 'folders').
+
 Фильтр по списку артикулов
   Ограничивает поиск только теми артикулами, которые есть
   в списке. Список можно:
@@ -1406,6 +1841,38 @@ ArtFlow Manager — краткое руководство
     даже если галочка «Пропускать существующие» снята.
     Работает ВМЕСТО «Заменить … на …»: при включённой нормализации
     те поля блокируются. Откат работает как обычно (через журнал).
+
+  ОБНУЛИТЬ ИМЯ ДО АРТИКУЛА (галочка под «Нормализовать номер»):
+    Убирает из имени файла все хвосты — остаётся только артикул:
+      67256_1.PNG → 67256.PNG      67256_pr.PNG → 67256.PNG
+      67256 1.PNG → 67256.PNG      артикул = имя папки или префикс имени
+    Файл 67256.PNG (уже материнский) не трогается — он считается
+    в отчёте как «Уже материнские».
+    Если новое имя уже занято — файл ПРОПУСКАЕТСЯ (конфликт имён):
+    не перезаписывается и «_2» не добавляется, даже если галочка
+    «Пропускать существующие» снята.
+    Перед запуском показывается окно «Обнуление имён — карта
+    конфликтов»: сколько артикулов с конфликтами, какие файлы
+    претендуют на одно имя и сколько будет пропущено.
+    Кнопки «Продолжить» / «Отмена» («Отмена» — операция не идёт).
+    В отчёте редактора появляется блок «ОБНУЛЕНИЕ ИМЁН»:
+    Переименовано: X · Пропущено (конфликт): Y · Уже материнские: Z.
+    В CSV такие строки имеют действие «обнулить».
+
+  ДУБЛИРОВАТЬ ФАЙЛ С СУФФИКСАМИ/ПРЕФИКСАМИ (галочка ниже):
+    Для каждого файла создаются копии с указанными суффиксами:
+      суффиксы «_01, _pr»  →  67246_01.png, 67246_pr.png
+      префикс «new_»       →  new_67246_01.png, new_67246_pr.png
+    Содержимое копий одинаковое (как у исходного файла).
+    Суффиксы перечисляются через запятую; поле «Префикс» —
+    необязательное (добавляется в начало имени копии).
+    Галочка «Удалить исходный файл» — после создания копий
+    исходный файл уходит в Корзину Windows (send2trash).
+    Копии учитывают «Раскладывать по папкам артикулов» и ресайз
+    (если он включён — копии тоже изменяются в размере).
+    Если суффиксы не заданы — предупреждение, операция не идёт.
+    Опции «Обнулить имя» и «Дублировать с суффиксами» —
+    взаимоисключающие (активна одна).
 
   ВАЖНО: если папка выбрана на удаление, файлы внутри не
   обрабатываются — они удалятся вместе с папкой.
@@ -1504,6 +1971,34 @@ ArtFlow Manager — краткое руководство
 
   Кнопки «Очистить» и «💾 Сохранить отчёт» — управление
   каждым логом отдельно.
+
+  Длинные строки (пути) переносятся по ширине окна —
+  горизонтальной «простыни» нет.
+
+  Цвета строк журнала:
+    красный  — ошибки ([!], «Ошибка», «Ошибок: N» при N > 0);
+    зелёный  — успешные операции ([+], [✓], [↶], «Готово»);
+    жёлтый   — дубликаты артикулов (строки со словом
+               «Дубликат…» и группы «Дубликаты» / «Файлы _pr»).
+
+  Структура отчёта (вкладка «Редактор — отчёт»):
+    В конце операции печатается блок «РЕЗУЛЬТАТЫ ОПЕРАЦИИ»
+    по группам — одна строка на артикул, файлы в скобках:
+      67256 (67256.PNG, 67256 1.PNG, 67256_pr.PNG)
+    Группы определяются по факту: «Дубликаты» (артикул —
+    несколько файлов), «Файлы _pr», «Одиночные» (артикул
+    с одним файлом), «Ошибки». Чего не было — той группы нет.
+
+  Кнопка «📊 Сохранить в CSV» — сохраняет структуру отчёта
+  в CSV: группа, артикул, файл, действие, размер/ошибка.
+
+  Кнопка «📋 Результаты» (и автоматически после операции) —
+  окно «Результаты операции. Дальнейшее действие»: для
+  каждой группы — кнопки «Скопировать в папку…»,
+  «Переместить в папку…», «Удалить (в корзину)»,
+  «Оставить без изменений». Действия применяются к файлам
+  в целевой папке (целевые пути операции). Если групп нет —
+  окно не показывается («Нет групп для действий»).
 
 ═══════════════════════════════════════════════════════════
 
@@ -2075,7 +2570,7 @@ class ScanSettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.app = app_ref
         self.title("Настройки сканирования")
-        self.geometry("580x720"); self.resizable(False, False)
+        self.geometry("600x820"); self.resizable(False, False)
         self.transient(parent); self.grab_set()
         self.result = None
         self.current = dict(current)
@@ -2142,16 +2637,37 @@ class ScanSettingsDialog(tk.Toplevel):
                            "На прочие маски (*_pr, *.psd, abc*, *test*)\n"
                            "не влияет.")
         ttk.Separator(content, orient='horizontal').pack(fill=tk.X, pady=4)
+        tk.Label(content, text="Искать:", font=("Segoe UI", 9, "bold")).pack(anchor=tk.W)
+        self.scan_target_var = tk.StringVar(value=SCAN_TARGET_FOLDERS)
+        for val, lbl, tip in (
+                (SCAN_TARGET_FOLDERS, "Папки (по шаблону, как раньше)",
+                 "Сканировать папки по шаблону поиска.\nПоведение как раньше."),
+                (SCAN_TARGET_FILES, "Файлы (по списку артикулов)",
+                 "Искать ФАЙЛЫ в папке и подпапках: артикул = префикс имени\n"
+                 "файла до «_» или пробела (67256.PNG, 67256 1.PNG → 67256).\n"
+                 "Файл попадает в результат, если его артикул есть в списке\n"
+                 "(галочка «Использовать фильтр по списку артикулов»)."),
+                (SCAN_TARGET_BOTH, "Папки и файлы",
+                 "Папки — по шаблону поиска, плюс файлы по списку артикулов\n"
+                 "(в папках, которые не попали в результаты как папки).")):
+            rb = tk.Radiobutton(content, text=lbl, variable=self.scan_target_var, value=val)
+            rb.pack(anchor=tk.W, padx=10)
+            self._tt(rb, tip)
+        ttk.Separator(content, orient='horizontal').pack(fill=tk.X, pady=4)
         self.use_list_var = tk.BooleanVar(value=False)
         chk_list = tk.Checkbutton(content, text="Использовать фильтр по списку артикулов",
                                   variable=self.use_list_var, font=("Segoe UI", 9, "bold"))
         chk_list.pack(anchor=tk.W, pady=(4, 0))
         self._tt(chk_list, "Искать только артикулы из указанного списка")
         row_list = tk.Frame(content); row_list.pack(fill=tk.X, pady=(4, 0), padx=20)
+        # Кнопка пакуется ПЕРВОЙ (side=RIGHT): иначе длинная подпись слева
+        # занимает ширину, и кнопка «Редактор списка» обрезается справа.
+        self.btn_edit_list = tk.Button(row_list, text="📝 Редактор списка",
+                                       command=self._edit_list)
+        self.btn_edit_list.pack(side=tk.RIGHT, padx=(8, 0))
         self.lbl_list_info = tk.Label(row_list, text="Список: пуст", anchor=tk.W,
-                                      fg="#444", font=("Segoe UI", 8))
-        self.lbl_list_info.pack(side=tk.LEFT)
-        tk.Button(row_list, text="📝 Редактор списка", command=self._edit_list).pack(side=tk.RIGHT)
+                                      justify=tk.LEFT, fg="#444", font=("Segoe UI", 8))
+        self.lbl_list_info.pack(side=tk.LEFT, fill=tk.X, expand=True)
         btn = tk.Frame(main); btn.pack(fill=tk.X, side=tk.BOTTOM, pady=10, padx=10)
         tk.Button(btn, text="Отмена", command=self._cancel, width=12).pack(side=tk.RIGHT, padx=5)
         tk.Button(btn, text="OK", command=self._ok, width=12, bg="#e1f5fe").pack(side=tk.RIGHT)
@@ -2178,6 +2694,9 @@ class ScanSettingsDialog(tk.Toplevel):
             self.current.get('article_list_settings', {}))
         if als.get('file'):
             txt += f" | Excel: {os.path.basename(als['file'])}"
+        # Длинную подпись подрезаем, чтобы она не выдавливала кнопку «Редактор списка»
+        if len(txt) > 46:
+            txt = txt[:45].rstrip() + "…"
         self.lbl_list_info.config(text=txt)
 
     def _on_ext(self):
@@ -2201,6 +2720,7 @@ class ScanSettingsDialog(tk.Toplevel):
         self.find_mode.set(s.get('find_mode', 'not_exists'))
         self.norm_var.set(s.get('mask_normalize', True))
         self.use_list_var.set(s.get('use_list', False))
+        self.scan_target_var.set(normalize_scan_target(s.get('scan_target', 'folders')))
         self._on_ext(); self._on_compare(); self._update_list_info()
 
     def _ok(self):
@@ -2231,6 +2751,7 @@ class ScanSettingsDialog(tk.Toplevel):
             'compare': self.compare_var.get(), 'compare_mode': self.compare_mode.get(),
             'find_mode': self.find_mode.get(), 'ext_choice': ch,
             'mask_normalize': self.norm_var.get(),
+            'scan_target': normalize_scan_target(self.scan_target_var.get()),
             'custom_ext': self.entry_custom_ext.get(), 'exts': exts,
             'use_list': self.use_list_var.get(),
             'list_articles': list(self.current.get('list_articles', [])),
@@ -2408,6 +2929,228 @@ class ScanTableDialog(tk.Toplevel):
 
 
 # ============================================================
+#  ОКНО «РЕЗУЛЬТАТЫ ОПЕРАЦИИ. ДАЛЬНЕЙШЕЕ ДЕЙСТВИЕ»
+# ============================================================
+class OperationResultsDialog(tk.Toplevel):
+    """Окно «Результаты операции. Дальнейшее действие».
+
+    Строится ДИНАМИЧЕСКИ по структуре отчёта редактора: на каждую группу —
+    строка с названием, количеством и кнопками:
+      «Скопировать в папку…», «Переместить в папку…»,
+      «Удалить (в корзину)», «Оставить без изменений».
+    Действия применяются к ЦЕЛЕВЫМ файлам операции (item['target']).
+    Окно не модальное (без grab_set) — закрытию программы не мешает.
+    """
+
+    TITLE = "Результаты операции. Дальнейшее действие"
+    ACTION_BUTTONS = (
+        ('copy', "Скопировать в папку…"),
+        ('move', "Переместить в папку…"),
+        ('delete', "Удалить (в корзину)"),
+        ('leave', "Оставить без изменений"),
+    )
+
+    def __init__(self, parent, structure, on_close=None):
+        super().__init__(parent)
+        self.title(self.TITLE)
+        self.structure = structure or {'groups': []}
+        self.on_close = on_close
+        self.group_rows = {}
+        self.lbl_empty = None
+        self.lbl_status = None
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.update_idletasks()
+        try:
+            w = min(1180, max(760, self.winfo_reqwidth() + 20))
+            h = min(700, max(220, self.winfo_reqheight() + 10))
+            x = parent.winfo_x() + max(0, (parent.winfo_width() - w) // 2)
+            y = parent.winfo_y() + max(0, (parent.winfo_height() - h) // 2)
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            self.geometry("960x320")
+
+    def _build(self):
+        pad = tk.Frame(self); pad.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
+        tk.Label(pad, text=self.TITLE, font=("Segoe UI", 11, "bold")).pack(anchor=tk.W)
+        groups = self.structure.get('groups') or []
+        if not groups:
+            self.lbl_empty = tk.Label(pad, text="Нет групп для действий",
+                                      font=("Segoe UI", 10), fg="#555")
+            self.lbl_empty.pack(anchor=tk.W, pady=(10, 0))
+            tk.Button(pad, text="Закрыть", command=self._close).pack(anchor=tk.E, pady=(12, 0))
+            return
+        tk.Label(pad,
+                 text=(f"Артикулов: {self.structure.get('articles', 0)}, "
+                       f"файлов: {self.structure.get('files', 0)}. "
+                       f"Выберите, что сделать с файлами каждой группы "
+                       f"(действия — с файлами в целевой папке):"),
+                 fg="#555", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 6))
+        for g in groups:
+            items = g.get('items') or []
+            key = g.get('key') or g.get('title') or ''
+            row = tk.Frame(pad, bd=1, relief=tk.GROOVE)
+            row.pack(fill=tk.X, pady=3)
+            if g.get('lines') and not items:
+                # Группа-итог без файлов («Обнуление имён») — только текст, без кнопок.
+                tk.Label(row, text="\n".join(str(x) for x in g['lines']),
+                         font=("Segoe UI", 9), fg="#222", justify=tk.LEFT,
+                         anchor=tk.W).pack(side=tk.LEFT, padx=8, pady=6)
+                continue
+            if key == 'errors':
+                cnt = f"{len(items)}"
+            else:
+                n_art = len({e.get('article', '') for e in items})
+                cnt = f"{n_art} арт., {len(items)} {files_word(len(items))}"
+            lbl = tk.Label(row, text=f"{g.get('title', key)} — {cnt}",
+                           font=("Segoe UI", 9, "bold"),
+                           fg=("#b91c1c" if key == 'errors' else "#222"))
+            lbl.pack(side=tk.LEFT, padx=8, pady=6)
+            box = tk.Frame(row); box.pack(side=tk.RIGHT)
+            buttons = {}
+            for act, text in self.ACTION_BUTTONS:
+                b = tk.Button(box, text=text,
+                              command=lambda k=key, a=act: self._on_action(k, a))
+                b.pack(side=tk.LEFT, padx=3, pady=4)
+                buttons[act] = b
+            self.group_rows[key] = {'label': lbl, 'buttons': buttons,
+                                    'items': items, 'title': g.get('title', key)}
+        self.lbl_status = tk.Label(pad, text="", fg="#555", anchor=tk.W, justify=tk.LEFT)
+        self.lbl_status.pack(fill=tk.X, pady=(6, 0))
+        tk.Button(pad, text="Закрыть", command=self._close).pack(anchor=tk.E, pady=(6, 0))
+
+    # ---------- кнопки ----------
+    def _on_action(self, group_key, action):
+        if action == 'leave':
+            self._close(); return
+        row = self.group_rows.get(group_key)
+        if not row:
+            return
+        if action in ('copy', 'move'):
+            title = ("Куда скопировать файлы группы" if action == 'copy'
+                     else "Куда переместить файлы группы")
+            d = filedialog.askdirectory(parent=self, title=title)
+            if not d:
+                return
+            self.run_action(group_key, action, d)
+        else:
+            self.run_action(group_key, action)
+
+    def run_action(self, group_key, action, dst_dir=None):
+        """Выполнить действие над файлами группы. Возвращает (done, errors)."""
+        row = self.group_rows.get(group_key)
+        if not row:
+            return 0, [f"нет группы: {group_key}"]
+        if action == 'leave':
+            return 0, []
+        items = row.get('items') or []
+        if action == 'delete':
+            if not messagebox.askyesno(
+                    "Удалить в корзину",
+                    f"Удалить {len(items)} {files_word(len(items))} группы "
+                    f"«{row.get('title', group_key)}» в Корзину Windows?",
+                    parent=self):
+                return 0, []
+        done, errors = apply_group_action(items, action, dst_dir)
+        self._after_action(group_key, action, done, errors)
+        return done, errors
+
+    def _after_action(self, group_key, action, done, errors):
+        row = self.group_rows.get(group_key)
+        names = {'copy': 'скопировано', 'move': 'перемещено',
+                 'delete': 'удалено в Корзину'}
+        tail = (f" — {names.get(action, action)}: {done}"
+                + (f", ошибок: {len(errors)}" if errors else ""))
+        if row:
+            try: row['label'].config(text=row['label'].cget('text') + tail)
+            except Exception: pass
+            for b in row['buttons'].values():
+                try: b.config(state=tk.DISABLED)
+                except Exception: pass
+        msg = f"«{row.get('title') if row else group_key}»{tail}"
+        if errors:
+            msg += "\n  " + "\n  ".join(errors[:10])
+            if len(errors) > 10:
+                msg += f"\n  … ещё {len(errors) - 10}"
+        if self.lbl_status is not None:
+            try:
+                self.lbl_status.config(text=msg,
+                                       fg=("#b91c1c" if errors else "#15803d"))
+            except Exception: pass
+
+    def _close(self):
+        cb, self.on_close = self.on_close, None
+        if cb:
+            try: cb(self)
+            except Exception: pass
+        try: self.destroy()
+        except Exception: pass
+
+
+# ============================================================
+#  ОКНО «ОБНУЛЕНИЕ ИМЁН — КАРТА КОНФЛИКТОВ»
+# ============================================================
+class ZeroNameMapDialog(tk.Toplevel):
+    """Мини-отчёт перед операцией «Обнулить имя до артикула».
+
+    Показывает артикулы, где на одно имя (<артикул>.<расширение>) претендует
+    больше одного файла: конфликтные файлы будут пропущены (не перезаписаны,
+    суффикс «_2» не добавляется).
+    Кнопки: «Продолжить» (result=True) / «Отмена» (result=False).
+    """
+    TITLE = "Обнуление имён — карта конфликтов"
+
+    def __init__(self, parent, conflicts=None, limit=20):
+        super().__init__(parent)
+        self.title(self.TITLE)
+        self.conflicts = conflicts or {}
+        self.limit = limit
+        self.result = None
+        self._build()
+        self.transient(parent); self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.update_idletasks()
+        try:
+            w = min(900, max(560, self.winfo_reqwidth() + 30))
+            h = min(600, max(200, self.winfo_reqheight() + 10))
+            x = parent.winfo_x() + max(0, (parent.winfo_width() - w) // 2)
+            y = parent.winfo_y() + max(0, (parent.winfo_height() - h) // 2)
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            self.geometry("640x320")
+
+    def lines(self):
+        """Текст окна: «Найдено N артикулов с конфликтами (M файлов).» + примеры."""
+        return zero_conflict_lines(self.conflicts, self.limit)
+
+    def _build(self):
+        pad = tk.Frame(self); pad.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
+        tk.Label(pad, text=self.TITLE, font=("Segoe UI", 11, "bold")).pack(anchor=tk.W)
+        frame = tk.Frame(pad); frame.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+        self.txt = tk.Text(frame, height=10, wrap=tk.NONE, font=("Consolas", 9))
+        sb = tk.Scrollbar(frame, orient=tk.VERTICAL, command=self.txt.yview)
+        self.txt.config(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.txt.insert("1.0", "\n".join(self.lines()))
+        self.txt.config(state=tk.DISABLED)
+        tk.Label(pad,
+                 text=("Конфликтные файлы будут пропущены (не перезаписываются, "
+                       "суффикс _2 не добавляется)."),
+                 fg="#555", font=("Segoe UI", 8)).pack(anchor=tk.W, pady=(4, 0))
+        btn = tk.Frame(pad); btn.pack(fill=tk.X, pady=(8, 0))
+        tk.Button(btn, text="Отмена", command=self._cancel, width=12).pack(side=tk.RIGHT, padx=4)
+        tk.Button(btn, text="Продолжить", command=self._ok, width=14,
+                  bg="#e1f5fe").pack(side=tk.RIGHT)
+
+    def _ok(self):
+        self.result = True; self.destroy()
+
+    def _cancel(self):
+        self.result = False; self.destroy()
+
+
+# ============================================================
 #  ОСНОВНОЕ ОКНО
 # ============================================================
 class App:
@@ -2430,6 +3173,10 @@ class App:
         self.general_settings = dict(DEFAULT_GENERAL)
         self.last_scan_results = []
         self.checked_scan_indices = set()
+        # Структура отчёта последней операции редактора (группы по факту) —
+        # из неё строится текст отчёта, CSV и окно «Результаты операции».
+        self.last_editor_report = None
+        self._results_window = None
 
         self.editor_source = tk.StringVar(value="scan")
         self.editor_manual_path = tk.StringVar(value="")
@@ -2448,6 +3195,13 @@ class App:
         # Нормализация номера в имени файла (_1 -> _01, _001 -> _01, _02_2 -> _02_2)
         self.file_normalize = tk.BooleanVar(value=False)
         self.file_normalize_number = tk.StringVar(value="")
+        # Обнуление имени до артикула (67256_1.PNG -> 67256.PNG; конфликты пропускаем)
+        self.file_zero_name = tk.BooleanVar(value=False)
+        # Дублирование файла с суффиксами/префиксом (67246.png -> 67246_01.png, 67246_pr.png)
+        self.file_duplicate_variants = tk.BooleanVar(value=False)
+        self.file_variant_suffixes = tk.StringVar(value="")
+        self.file_variant_prefix = tk.StringVar(value="")
+        self.file_variant_delete_src = tk.BooleanVar(value=False)
         # Подготовка изображений (всё по умолчанию ВЫКЛ):
         #   суффикс/префикс имени, раскладка по папкам артикулов, ресайз PNG/JPG
         self.file_prefix = tk.StringVar(value="")
@@ -2552,6 +3306,11 @@ class App:
             self.file_add_position.set(es.get('file_add_position', 'suffix'))
             self.file_normalize.set(es.get('file_normalize', False))
             self.file_normalize_number.set(es.get('file_normalize_number', ''))
+            self.file_zero_name.set(es.get('file_zero_name', False))
+            self.file_duplicate_variants.set(es.get('file_duplicate_variants', False))
+            self.file_variant_suffixes.set(es.get('file_variant_suffixes', ''))
+            self.file_variant_prefix.set(es.get('file_variant_prefix', ''))
+            self.file_variant_delete_src.set(es.get('file_variant_delete_src', False))
             self.file_prefix.set(es.get('file_prefix', ''))
             self.file_suffix.set(es.get('file_suffix', ''))
             self.file_group_article.set(es.get('file_group_by_article', False))
@@ -2593,6 +3352,11 @@ class App:
                 'file_add_position': self.file_add_position.get(),
                 'file_normalize': self.file_normalize.get(),
                 'file_normalize_number': self.file_normalize_number.get(),
+                'file_zero_name': self.file_zero_name.get(),
+                'file_duplicate_variants': self.file_duplicate_variants.get(),
+                'file_variant_suffixes': self.file_variant_suffixes.get(),
+                'file_variant_prefix': self.file_variant_prefix.get(),
+                'file_variant_delete_src': self.file_variant_delete_src.get(),
                 'file_prefix': self.file_prefix.get(),
                 'file_suffix': self.file_suffix.get(),
                 'file_group_by_article': self.file_group_article.get(),
@@ -2997,6 +3761,70 @@ class App:
         self._tt(self.btn_preview_norm,
                  "Показать в журнале редактора «было → станет».\n"
                  "Ничего не меняет — только отчёт.")
+        # --- Обнулить имя до артикула: 67256_1.PNG → 67256.PNG ---
+        row_ffzero = tk.Frame(box_ff); row_ffzero.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(row_ffzero, text="", width=15).pack(side=tk.LEFT)
+        self.chk_file_zero_name = tk.Checkbutton(row_ffzero,
+            text="Обнулить имя до артикула",
+            variable=self.file_zero_name, command=self.update_editor_state)
+        self.chk_file_zero_name.pack(side=tk.LEFT)
+        self._tt(self.chk_file_zero_name,
+                 "Убрать из имени файла все хвосты — оставить артикул:\n"
+                 "  67256_1.PNG  → 67256.PNG\n"
+                 "  67256_pr.PNG → 67256.PNG\n"
+                 "  67256 1.PNG  → 67256.PNG\n"
+                 "Файл 67256.PNG (уже материнский) не трогается.\n"
+                 "Если новое имя уже занято — файл ПРОПУСКАЕТСЯ\n"
+                 "(не перезаписывается, «_2» не добавляется).\n"
+                 "Перед запуском показывается карта конфликтов.")
+        self.lbl_zero_hint = tk.Label(row_ffzero,
+            text="67256_1.PNG → 67256.PNG   ·   конфликтные имена пропускаются",
+            fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+        self.lbl_zero_hint.pack(side=tk.LEFT, padx=(12, 0))
+        # --- Дублировать файл с суффиксами/префиксами ---
+        row_ffdup = tk.Frame(box_ff); row_ffdup.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(row_ffdup, text="", width=15).pack(side=tk.LEFT)
+        self.chk_file_duplicate_variants = tk.Checkbutton(row_ffdup,
+            text="Дублировать файл с суффиксами/префиксами",
+            variable=self.file_duplicate_variants, command=self.update_editor_state)
+        self.chk_file_duplicate_variants.pack(side=tk.LEFT)
+        self._tt(self.chk_file_duplicate_variants,
+                 "Для каждого файла создаются копии с указанными суффиксами:\n"
+                 "   суффиксы _01, _pr  →  67246_01.png, 67246_pr.png\n"
+                 "   префикс new_       →  new_67246_01.png, new_67246_pr.png\n"
+                 "Содержимое копий одинаковое (как у исходного файла).\n"
+                 "Суффиксы перечисляются через запятую.\n"
+                 "Работает вместе с ресайзом и раскладкой по артикулам.")
+        tk.Label(row_ffdup, text="Суффиксы (через запятую):").pack(side=tk.LEFT, padx=(10, 0))
+        self.entry_variant_suffixes = tk.Entry(row_ffdup,
+            textvariable=self.file_variant_suffixes, width=18)
+        self.entry_variant_suffixes.pack(side=tk.LEFT, padx=4)
+        self._bind_entry(self.entry_variant_suffixes)
+        self._tt(self.entry_variant_suffixes,
+                 "Суффиксы копий через запятую. Например:  _01, _pr\n"
+                 "Пусто — операция не выполняется.")
+        tk.Label(row_ffdup, text="Префикс (опционально):").pack(side=tk.LEFT, padx=(8, 0))
+        self.entry_variant_prefix = tk.Entry(row_ffdup,
+            textvariable=self.file_variant_prefix, width=8)
+        self.entry_variant_prefix.pack(side=tk.LEFT, padx=4)
+        self._bind_entry(self.entry_variant_prefix)
+        self._tt(self.entry_variant_prefix,
+                 "Добавляется в НАЧАЛО имени каждой копии.\n"
+                 "Например:  new_   →   new_67246_01.png")
+        self.chk_variant_delete_src = tk.Checkbutton(row_ffdup,
+            text="Удалить исходный файл",
+            variable=self.file_variant_delete_src, command=self.update_editor_state)
+        self.chk_variant_delete_src.pack(side=tk.LEFT, padx=(10, 0))
+        self._tt(self.chk_variant_delete_src,
+                 "После создания копий исходный файл удаляется\n"
+                 "в Корзину Windows (send2trash).")
+        row_ffdup2 = tk.Frame(box_ff); row_ffdup2.pack(fill=tk.X, pady=(1, 0))
+        tk.Label(row_ffdup2, text="", width=15).pack(side=tk.LEFT)
+        self.lbl_variant_hint = tk.Label(row_ffdup2,
+            text=("Для каждого файла создаются копии с указанными суффиксами "
+                  "(например, 67246_01.png, 67246_pr.png). Содержимое одинаковое"),
+            fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+        self.lbl_variant_hint.pack(side=tk.LEFT)
         row_ffi = tk.Frame(box_ff); row_ffi.pack(fill=tk.X, pady=(2, 0))
         tk.Label(row_ffi, text="", width=15).pack(side=tk.LEFT)
         ffi_inner = tk.Frame(row_ffi); ffi_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -3168,17 +3996,25 @@ class App:
         tk.Button(bar1, text="Очистить", command=lambda: self.clear_log(self.log_scan)).pack(side=tk.LEFT, padx=2)
         tk.Button(bar1, text="💾 Сохранить отчёт",
                   command=lambda: self.save_log(self.log_scan, "scan_report.txt")).pack(side=tk.LEFT, padx=2)
-        self.log_scan = scrolledtext.ScrolledText(tab1, wrap=tk.NONE, state=tk.DISABLED,
+        self.log_scan = scrolledtext.ScrolledText(tab1, wrap=tk.WORD, state=tk.DISABLED,
                                                   bg="#fafafa", font=("Consolas", 10))
         self.log_scan.pack(fill=tk.BOTH, expand=True, pady=4)
+        self._setup_log_tags(self.log_scan)
         tab2 = tk.Frame(self.notebook); self.notebook.add(tab2, text=" Редактор — отчёт ")
         bar2 = tk.Frame(tab2); bar2.pack(fill=tk.X, pady=(4, 0))
         tk.Button(bar2, text="Очистить", command=lambda: self.clear_log(self.log_edit)).pack(side=tk.LEFT, padx=2)
         tk.Button(bar2, text="💾 Сохранить отчёт",
                   command=lambda: self.save_log(self.log_edit, "editor_report.txt")).pack(side=tk.LEFT, padx=2)
-        self.log_edit = scrolledtext.ScrolledText(tab2, wrap=tk.NONE, state=tk.DISABLED,
+        self.btn_edit_csv = tk.Button(bar2, text="📊 Сохранить в CSV",
+                                      command=self.save_report_csv)
+        self.btn_edit_csv.pack(side=tk.LEFT, padx=2)
+        self.btn_results = tk.Button(bar2, text="📋 Результаты",
+                                     command=self.show_operation_results)
+        self.btn_results.pack(side=tk.LEFT, padx=2)
+        self.log_edit = scrolledtext.ScrolledText(tab2, wrap=tk.WORD, state=tk.DISABLED,
                                                   bg="#f7fbe7", font=("Consolas", 10))
         self.log_edit.pack(fill=tk.BOTH, expand=True, pady=4)
+        self._setup_log_tags(self.log_edit)
 
     # ---------- Логи ----------
     def clear_log(self, widget):
@@ -3196,10 +4032,75 @@ class App:
             except Exception as e:
                 messagebox.showerror("Ошибка", f"Не удалось: {e}")
 
-    def log_message(self, which, msg):
+    @staticmethod
+    def _setup_log_tags(widget):
+        """Теги подсветки журнала: error — красный, success — зелёный, duplicate — жёлтый."""
+        for name, opts in LOG_TAG_STYLES.items():
+            try: widget.tag_configure(name, **opts)
+            except Exception: pass
+
+    def log_message(self, which, msg, tag=None):
         widget = self.log_scan if which == "scan" else self.log_edit
         widget.config(state=tk.NORMAL)
-        widget.insert(tk.END, msg + "\n"); widget.see(tk.END); widget.config(state=tk.DISABLED)
+        use_tag = tag if tag is not None else log_line_tag(msg)
+        if use_tag:
+            widget.insert(tk.END, msg + "\n", use_tag)
+        else:
+            widget.insert(tk.END, msg + "\n")
+        widget.see(tk.END); widget.config(state=tk.DISABLED)
+
+    # ---------- Структура отчёта, CSV, «Результаты операции» ----------
+    def save_report_csv(self):
+        """Кнопка «📊 Сохранить в CSV» — структура отчёта последней операции."""
+        st = getattr(self, 'last_editor_report', None)
+        if not st or not st.get('groups'):
+            messagebox.showinfo(
+                "Нет данных",
+                "Нет структуры отчёта: сначала выполните операцию в редакторе.")
+            return
+        fp = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV (Excel)", "*.csv"), ("Все файлы", "*.*")],
+            initialfile="editor_report.csv")
+        if not fp:
+            return
+        try:
+            n = write_report_csv(st, fp)
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось сохранить CSV:\n{e}"); return
+        messagebox.showinfo("Успех", f"Сохранено строк: {n}\n{fp}")
+
+    def _maybe_show_operation_results(self):
+        """После операции в редакторе — окно «Результаты операции. Дальнейшее действие»."""
+        st = getattr(self, 'last_editor_report', None)
+        if not st or not st.get('groups') or st.get('interrupted'):
+            return
+        try:
+            self.root.after(60, self.show_operation_results)
+        except Exception:
+            pass
+
+    def show_operation_results(self):
+        """Окно «Результаты операции. Дальнейшее действие» по структуре отчёта."""
+        st = getattr(self, 'last_editor_report', None)
+        if not st:
+            messagebox.showinfo("Нет результатов",
+                                "Сначала выполните операцию в редакторе.")
+            return None
+        win = getattr(self, '_results_window', None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift(); return win
+            except Exception:
+                pass
+        win = OperationResultsDialog(self.root, st, on_close=self._on_results_closed)
+        self._results_window = win
+        return win
+
+    def _on_results_closed(self, win):
+        if getattr(self, '_results_window', None) is win:
+            self._results_window = None
 
     # ---------- Горячие клавиши ----------
     def _on_ctrl_key(self, event):
@@ -3323,6 +4224,9 @@ class App:
             n = len(s.get('list_articles', []))
             mm = 'точн' if s.get('list_match') == 'exact' else 'содерж'
             txt += f" | список: {n} ({mm})"
+        target = normalize_scan_target(s.get('scan_target', 'folders'))
+        if target != SCAN_TARGET_FOLDERS:
+            txt += f" | искать: {SCAN_TARGET_LABELS.get(target, target)}"
         self.lbl_scan_info.config(text=txt)
 
     def _get_sample_article_from_list(self):
@@ -3557,6 +4461,21 @@ class App:
             self.lbl_file_example.config(text=example)
             self.lbl_file_explain.config(text=explain)
             return
+        if self.file_zero_name.get():
+            # Предпросмотр «Обнулить имя до артикула»: остаётся только артикул.
+            art = file_article(src_full)
+            zero_full = zero_name_target(src_full, art)
+            if zero_full == src_full:
+                example = f"Пример: {src_full} → {zero_full}   (уже материнское имя)"
+                explain = "Обнулить имя до артикула: имя не изменится."
+            else:
+                example = f"Пример: {src_full} → {zero_full}"
+                explain = ("Обнулить имя до артикула: останется только артикул "
+                           "(хвосты _1, _pr, пробелы убираются). "
+                           "Занятое имя — файл пропускается.")
+            self.lbl_file_example.config(text=example)
+            self.lbl_file_explain.config(text=explain)
+            return
         new_base = self._apply_rename_all(base, ren_from, ren_to, add_pos)
         if pfx or sfx:
             new_base = f"{pfx}{new_base}{sfx}"
@@ -3639,13 +4558,30 @@ class App:
         delete_on = bool(file_ok and self.file_action.get() == 'delete')
         st_edit = tk.DISABLED if delete_on else st_ff
         norm_on = bool(file_ok and self.file_normalize.get() and not delete_on)
-        # При включённой нормализации номера ручная замена «Заменить … на …» не используется.
-        st_ren = tk.DISABLED if (norm_on or delete_on) else st_ff
+        zero_on = bool(file_ok and self.file_zero_name.get() and not delete_on)
+        variant_on = bool(file_ok and self.file_duplicate_variants.get() and not delete_on)
+        # При включённой нормализации номера / обнулении имени ручная замена
+        # «Заменить … на …» не используется.
+        st_ren = tk.DISABLED if (norm_on or zero_on or delete_on) else st_ff
         for w in [self.entry_file_from, self.entry_file_to]:
             w.config(state=st_ren)
         self.chk_file_normalize.config(state=st_edit)
         self.entry_file_normalize_number.config(state=tk.NORMAL if norm_on else tk.DISABLED)
         self.btn_preview_norm.config(state=tk.NORMAL if norm_on else tk.DISABLED)
+        # --- «Обнулить имя до артикула» ↔ «Дублировать с суффиксами» — взаимоисключающие ---
+        self.chk_file_zero_name.config(
+            state=(tk.DISABLED if (st_edit == tk.DISABLED or variant_on) else tk.NORMAL))
+        self.chk_file_duplicate_variants.config(
+            state=(tk.DISABLED if (st_edit == tk.DISABLED or zero_on) else tk.NORMAL))
+        self.lbl_zero_hint.config(fg=("#222" if zero_on else "#888"))
+        st_var = tk.NORMAL if variant_on else tk.DISABLED
+        for w in (self.entry_variant_suffixes, self.entry_variant_prefix):
+            w.config(state=st_var)
+        self.lbl_variant_hint.config(fg=("#222" if variant_on else "#888"))
+        if not HAS_SEND2TRASH and self.file_variant_delete_src.get():
+            self.file_variant_delete_src.set(False)
+        self.chk_variant_delete_src.config(
+            state=(st_var if HAS_SEND2TRASH else tk.DISABLED))
         self.rb_file_all.config(state=st_ff)
         self.rb_file_filtered.config(state=st_ff)
         if files_blocked_by_delete:
@@ -3750,7 +4686,9 @@ class App:
                     block_reason = "Папки: имя не меняется — копия/перемещение в ту же папку невозможны"
             if block_reason is None and self.work_files.get() and self.file_action.get() in ('copy', 'move'):
                 if (not self.file_replace_from.get() and not self.file_replace_to.get()
-                        and not upd_date and not self.file_normalize.get()):
+                        and not upd_date and not self.file_normalize.get()
+                        and not self.file_zero_name.get()
+                        and not self.file_duplicate_variants.get()):
                     block_reason = "Файлы: имя не меняется — копия/перемещение в ту же папку невозможны"
 
         if (block_reason is None and not HAS_SEND2TRASH
@@ -3869,8 +4807,14 @@ class App:
         normalize = st.get('mask_normalize', True)
         num_main = parse_number_mask(mask) if normalize else None
         num_cmp = parse_number_mask(cmask) if (compare and normalize) else None
+        # Что искать: папки (как раньше) / файлы по списку артикулов / и то, и другое
+        scan_target = normalize_scan_target(st.get('scan_target', 'folders'))
+        want_folders = scan_target in (SCAN_TARGET_FOLDERS, SCAN_TARGET_BOTH)
+        want_files = scan_target in (SCAN_TARGET_FILES, SCAN_TARGET_BOTH)
         total_folders = 0; total_main = 0; total_cmp = 0
         found = []; missing = []; results = []; skipped_by_list = 0
+        file_found = []             # относительные пути найденных файлов (для отчёта)
+        skipped_files_by_list = 0   # файлов не из списка артикулов
         interrupted = False
         stack = [(root_dir, "")]
         while stack:
@@ -3881,6 +4825,7 @@ class App:
             try:
                 with os.scandir(abs_path) as it:
                     dirs, main_a, cmp_a, all_files = [], set(), set(), []
+                    file_hits = []      # файлы, чей артикул есть в списке (режим «файлы»)
                     for entry in it:
                         try:
                             if entry.is_dir(follow_symlinks=False): dirs.append(entry.name); continue
@@ -3891,6 +4836,16 @@ class App:
                         if dot > 0: np, ep = fname[:dot], fname[dot:].lower()
                         else: np, ep = fname, ''
                         if exts is not None and ep not in exts: continue
+                        # Режим «Искать файлы»: артикул — префикс имени файла до «_»
+                        # или пробела (67256.PNG / 67256 1.PNG → 67256); файл
+                        # отбирается, если его артикул есть в списке (use_list).
+                        if want_files:
+                            art = file_article(fname, abs_path)
+                            if (not use_list) or article_matches_list(
+                                    art, list_articles, list_match):
+                                file_hits.append(fname)
+                            else:
+                                skipped_files_by_list += 1
                         if num_main is not None:
                             if matches_number_mask(np, folder_name, num_main):
                                 total_main += 1; main_a.add(folder_name)
@@ -3904,35 +4859,50 @@ class App:
                                 total_cmp += 1; cmp_a.add(extract_article(np, suf_cmp))
             except (PermissionError, FileNotFoundError, OSError): continue
             total_folders += 1
-            if not folder_matches_list(folder_name):
-                skipped_by_list += 1
-                for d in dirs:
-                    sub_abs = os.path.join(abs_path, d)
-                    sub_rel = os.path.join(rel_path, d) if rel_path else d
-                    stack.append((sub_abs, sub_rel))
-                continue
-            in_result = False; arts_here = []
-            if not compare:
-                if fmode == 'exists' and main_a:
-                    in_result = True; arts_here = sorted(main_a); found.append((rel_path, arts_here))
-                elif fmode == 'not_exists' and not main_a:
-                    in_result = True; missing.append((rel_path, []))
-            else:
-                if cmode == 'missing_pair':
-                    diff = main_a - cmp_a
-                    if diff: in_result = True; arts_here = sorted(diff); missing.append((rel_path, arts_here))
+            folder_record_added = False
+            if want_folders:
+                if not folder_matches_list(folder_name):
+                    # Папка не из списка: как папку её пропускаем, но файлы в режиме
+                    # «папки и файлы» всё равно проверяем (блок ниже).
+                    skipped_by_list += 1
                 else:
-                    diff = cmp_a - main_a
-                    if diff: in_result = True; arts_here = sorted(diff); missing.append((rel_path, arts_here))
-            # Корневая папка (rel_path == "") — это сам выбранный путь, а не папка
-            # внутри него. В таблицу редактора она попадает только тогда, когда в ней
-            # реально есть совпадения: иначе в отчёте появлялась лишняя строка «.»
-            # с нулём файлов (в логе «6 папок», а записей — 7).
-            if in_result and not (rel_path == "" and not arts_here):
-                results.append({'article': arts_here[0] if arts_here else os.path.basename(abs_path),
-                                'folder_abs': abs_path,
-                                'folder_rel': rel_path if rel_path else ".",
-                                'files': all_files})
+                    in_result = False; arts_here = []
+                    if not compare:
+                        if fmode == 'exists' and main_a:
+                            in_result = True; arts_here = sorted(main_a); found.append((rel_path, arts_here))
+                        elif fmode == 'not_exists' and not main_a:
+                            in_result = True; missing.append((rel_path, []))
+                    else:
+                        if cmode == 'missing_pair':
+                            diff = main_a - cmp_a
+                            if diff: in_result = True; arts_here = sorted(diff); missing.append((rel_path, arts_here))
+                        else:
+                            diff = cmp_a - main_a
+                            if diff: in_result = True; arts_here = sorted(diff); missing.append((rel_path, arts_here))
+                    # Корневая папка (rel_path == "") — это сам выбранный путь, а не папка
+                    # внутри него. В таблицу редактора она попадает только тогда, когда в ней
+                    # реально есть совпадения: иначе в отчёте появлялась лишняя строка «.»
+                    # с нулём файлов (в логе «6 папок», а записей — 7).
+                    if in_result and not (rel_path == "" and not arts_here):
+                        results.append({'article': arts_here[0] if arts_here else os.path.basename(abs_path),
+                                        'folder_abs': abs_path,
+                                        'folder_rel': rel_path if rel_path else ".",
+                                        'files': all_files})
+                        folder_record_added = True
+            # Режим «Искать файлы»: одна запись редактора на папку, в 'files' —
+            # ТОЛЬКО найденные файлы (редактор обработает именно их).
+            # В режиме «папки и файлы» запись папки уже содержит все её файлы,
+            # поэтому вторую запись на ту же папку не добавляем.
+            if want_files and file_hits:
+                hits_sorted = sorted(file_hits)
+                for fn in hits_sorted:
+                    file_found.append(fn if rel_path == "" else os.path.join(rel_path, fn))
+                if not folder_record_added:
+                    results.append({'article': file_article(hits_sorted[0], abs_path),
+                                    'folder_abs': abs_path,
+                                    'folder_rel': rel_path if rel_path else ".",
+                                    'files': hits_sorted,
+                                    'file_results': True})
             for d in dirs:
                 sub_abs = os.path.join(abs_path, d)
                 sub_rel = os.path.join(rel_path, d) if rel_path else d
@@ -3946,35 +4916,33 @@ class App:
             q.put(("scan", f"Найдено до остановки: {len(results)} записей"))
             q.put(("DONE_SCAN", f"⏹ Сканирование прервано. Найдено: {len(results)} записей"))
         else:
-            q.put(("scan", f"Шаблон: {mask}"))
-            if compare: q.put(("scan", f"Сравнение: {cmask}"))
-            q.put(("scan", "Нормализация номеров: " +
-                          ("ВКЛ (`_1`=`_01`, `_02_2`=`_02`)" if normalize else "ВЫКЛ")))
+            q.put(("scan", "Искать: " + SCAN_TARGET_LABELS.get(scan_target, scan_target)))
+            if want_folders:
+                q.put(("scan", f"Шаблон: {mask}"))
+                if compare: q.put(("scan", f"Сравнение: {cmask}"))
+                q.put(("scan", "Нормализация номеров: " +
+                              ("ВКЛ (`_1`=`_01`, `_02_2`=`_02`)" if normalize else "ВЫКЛ")))
             if use_list:
                 if list_refresh_note:
                     q.put(("scan", list_refresh_note))
                 mm = 'точное' if list_match == 'exact' else 'содержит'
                 q.put(("scan", f"Фильтр по списку: ВКЛ ({len(list_articles)} арт., {mm})"))
-                q.put(("scan", f"Пропущено папок (нет в списке): {skipped_by_list}"))
+                if want_folders:
+                    q.put(("scan", f"Пропущено папок (нет в списке): {skipped_by_list}"))
+                if want_files:
+                    q.put(("scan", f"Пропущено файлов (нет в списке): {skipped_files_by_list}"))
             else:
                 q.put(("scan", "Фильтр по списку: ВЫКЛ"))
+            if want_files and (not use_list or not list_articles):
+                q.put(("scan", "Внимание: список артикулов не задан — в режиме «файлы» "
+                               "берутся ВСЕ файлы (с учётом расширений)"))
             q.put(("scan", f"Всего папок: {total_folders}")); q.put(("scan", ""))
-            if compare:
-                if cmode == 'missing_pair': q.put(("scan", f"РЕЖИМ: где есть '{mask}', но НЕТ '{cmask}'"))
-                else: q.put(("scan", f"РЕЖИМ: где есть '{cmask}', но НЕТ '{mask}'"))
-                articles = []
-                for _, arts in missing: articles.extend(arts)
-                seen, uniq = set(), []
-                for a in articles:
-                    if a and a not in seen: seen.add(a); uniq.append(a)
-                q.put(("scan", f"Найдено артикулов: {len(uniq)}"))
-                q.put(("scan", "")); q.put(("scan", f"--- Артикулы ({len(uniq)}) ---")); q.put(("scan", ""))
-                for a in uniq: q.put(("scan", a))
-            else:
-                if fmode == 'exists':
-                    q.put(("scan", f"РЕЖИМ: где есть '{mask}'"))
+            if want_folders:
+                if compare:
+                    if cmode == 'missing_pair': q.put(("scan", f"РЕЖИМ: где есть '{mask}', но НЕТ '{cmask}'"))
+                    else: q.put(("scan", f"РЕЖИМ: где есть '{cmask}', но НЕТ '{mask}'"))
                     articles = []
-                    for _, arts in found: articles.extend(arts)
+                    for _, arts in missing: articles.extend(arts)
                     seen, uniq = set(), []
                     for a in articles:
                         if a and a not in seen: seen.add(a); uniq.append(a)
@@ -3982,16 +4950,46 @@ class App:
                     q.put(("scan", "")); q.put(("scan", f"--- Артикулы ({len(uniq)}) ---")); q.put(("scan", ""))
                     for a in uniq: q.put(("scan", a))
                 else:
-                    folders_only = [r for r, _ in missing if r != ""]
-                    q.put(("scan", f"РЕЖИМ: где НЕТ '{mask}'"))
-                    q.put(("scan", f"Найдено папок: {len(folders_only)}"))
-                    q.put(("scan", "")); q.put(("scan", f"--- Папки ({len(folders_only)}) ---")); q.put(("scan", ""))
-                    for r in folders_only: q.put(("scan", r))
+                    if fmode == 'exists':
+                        q.put(("scan", f"РЕЖИМ: где есть '{mask}'"))
+                        articles = []
+                        for _, arts in found: articles.extend(arts)
+                        seen, uniq = set(), []
+                        for a in articles:
+                            if a and a not in seen: seen.add(a); uniq.append(a)
+                        q.put(("scan", f"Найдено артикулов: {len(uniq)}"))
+                        q.put(("scan", "")); q.put(("scan", f"--- Артикулы ({len(uniq)}) ---")); q.put(("scan", ""))
+                        for a in uniq: q.put(("scan", a))
+                    else:
+                        folders_only = [r for r, _ in missing if r != ""]
+                        q.put(("scan", f"РЕЖИМ: где НЕТ '{mask}'"))
+                        q.put(("scan", f"Найдено папок: {len(folders_only)}"))
+                        q.put(("scan", "")); q.put(("scan", f"--- Папки ({len(folders_only)}) ---")); q.put(("scan", ""))
+                        for r in folders_only: q.put(("scan", r))
+            if want_files:
+                q.put(("scan", ""))
+                if use_list and list_articles:
+                    q.put(("scan", "РЕЖИМ: файлы по списку артикулов "
+                                   f"({len(list_articles)} арт., "
+                                   f"{'точное' if list_match == 'exact' else 'содержит'})"))
+                else:
+                    q.put(("scan", "РЕЖИМ: файлы (список артикулов не задан)"))
+                q.put(("scan", f"Найдено файлов: {len(file_found)}"))
+                if file_found:
+                    q.put(("scan", ""))
+                    q.put(("scan", f"--- Файлы ({len(file_found)}) ---"))
+                    q.put(("scan", ""))
+                    for p in file_found[:SCAN_FILE_LIST_LIMIT]:
+                        q.put(("scan", p))
+                    if len(file_found) > SCAN_FILE_LIST_LIMIT:
+                        q.put(("scan", f"… ещё {len(file_found) - SCAN_FILE_LIST_LIMIT}"))
             q.put(("scan", ""))
             q.put(("scan", f"Время сканирования: {dur}"))
             q.put(("scan", f"Найдено для редактора: {len(results)} записей"))
             q.put(("scan", f"Все {len(results)} записей отмечены по умолчанию."))
-            q.put(("DONE_SCAN", f"Сканирование завершено ({len(results)} записей)"))
+            q.put(("DONE_SCAN", f"Сканирование завершено ({len(results)} записей"
+                                 + (f", найдено файлов: {len(file_found)}" if want_files else "")
+                                 + ")"))
 
     # ---------- Очередь ----------
     def poll_queue(self):
@@ -3999,7 +4997,8 @@ class App:
             while True:
                 msg = self.log_queue.get_nowait()
                 if isinstance(msg, tuple):
-                    kind, text = msg
+                    kind, text = msg[0], msg[1]
+                    tag = msg[2] if len(msg) > 2 else None
                     if kind == "DONE_SCAN":
                         self.is_processing = False; self.stop_animation()
                         self.progress.stop(); self.progress.config(mode='determinate')
@@ -4020,6 +5019,7 @@ class App:
                         self.btn_stop_scan.config(state=tk.DISABLED)
                         self.btn_stop_editor.config(state=tk.DISABLED)
                         self.update_editor_state(); self.update_journal_label()
+                        self._maybe_show_operation_results()
                     elif kind == "PROGRESS":
                         try:
                             cur, total = text
@@ -4028,7 +5028,7 @@ class App:
                             self.lbl_progress.config(text=f"Обработано: {cur} из {total} ({pct}%)")
                         except Exception: pass
                     else:
-                        self.log_message(kind, text)
+                        self.log_message(kind, text, tag)
                 else:
                     self.status_var.set(str(msg))
         except queue.Empty:
@@ -4159,6 +5159,19 @@ class App:
         return True
 
     # ---------- Редактор ----------
+    def _zero_conflict_map(self, source_items, filters=None, file_filter_mode="all"):
+        """Карта конфликтов «Обнулить имя до артикула»: {артикул: [имена файлов]}.
+
+        Учитывается тот же отбор файлов, что и в операции (фильтр файлов, если
+        включён режим «Файлы по фильтру»). Конфликт — на одно имя
+        (<артикул><расширение>) претендует больше одного файла.
+        """
+        def _accept(path):
+            if file_filter_mode == 'filtered' and filters:
+                return self._file_matches_filters(path, filters)
+            return True
+        return build_zero_conflict_map(collect_article_files(source_items, _accept))
+
     def _get_source_items(self):
         if self.editor_source.get() == "scan":
             if not self.last_scan_results:
@@ -4173,7 +5186,25 @@ class App:
             manual = self.editor_manual_path.get().strip().strip('"').strip("'")
             if not manual or not os.path.exists(manual):
                 return None, "Укажите существующую папку-источник"
-            return self._collect_items_from_path(manual), None
+            items = self._collect_items_from_path(manual)
+            # «Папка вручную» + «Обрабатывать файлы» + фильтр по списку артикулов:
+            # оставляем только файлы, чей артикул (префикс имени до «_»/пробела)
+            # есть в списке из Excel. Фильтр выключен — берём все файлы, как раньше.
+            use_list = self.scan_settings.get('use_list', False)
+            list_articles = list(self.scan_settings.get('list_articles', []) or [])
+            if use_list and list_articles and self.work_files.get():
+                list_match = self.scan_settings.get('list_match', 'exact')
+                kept = []
+                for rec in items:
+                    files = [fn for fn in rec.get('files', [])
+                             if article_matches_list(
+                                 file_article(fn, rec.get('folder_abs', '')),
+                                 list_articles, list_match)]
+                    if files:
+                        rec = dict(rec); rec['files'] = files
+                        kept.append(rec)
+                items = kept
+            return items, None
 
     def _count_will_change(self, source_items, is_folder, ren_from, ren_to, add_pos,
                            normalize=False, want=None):
@@ -4223,6 +5254,30 @@ class App:
         file_norm_want, norm_err = self._get_normalize_want() if file_normalize else (None, None)
         if norm_err:
             messagebox.showerror("Ошибка", norm_err); return
+
+        # «Обнулить имя до артикула»: 67256_1.PNG → 67256.PNG (хвосты убираются,
+        # конфликтные имена пропускаются). При действии «Удалить» не применяется.
+        file_zero_name = (bool(self.file_zero_name.get())
+                          and self.work_files.get() and file_action != 'delete')
+        # «Дублировать файл с суффиксами/префиксами»: 67246.png →
+        # 67246_01.png, 67246_pr.png (копии с тем же содержимым).
+        dup_variants = (bool(self.file_duplicate_variants.get())
+                        and self.work_files.get() and file_action != 'delete')
+        variant_suffixes = (parse_variant_suffixes(self.file_variant_suffixes.get())
+                            if dup_variants else [])
+        variant_prefix = self.file_variant_prefix.get().strip() if dup_variants else ""
+        variant_delete_src = (bool(self.file_variant_delete_src.get())
+                              and dup_variants and file_action != 'delete')
+        if file_zero_name and dup_variants:
+            messagebox.showerror("Ошибка",
+                "Опции «Обнулить имя до артикула» и «Дублировать файл с суффиксами/\n"
+                "префиксами» несовместимы — включите только одну из них.")
+            return
+        if dup_variants and not variant_suffixes:
+            messagebox.showwarning("Суффиксы не заданы",
+                "Для «Дублировать файл с суффиксами/префиксами» укажите суффиксы\n"
+                "через запятую (например:  _01, _pr).\n\nОперация не выполняется.")
+            return
 
         # Подготовка изображений: суффикс/префикс имени, раскладка по артикулам, ресайз.
         # Всё добавляемое: при пустых полях и снятых галочках поведение прежнее.
@@ -4305,7 +5360,8 @@ class App:
                                                      want=file_norm_want)
             not_empty_ren = True
         if (not_empty_ren and total_changes == 0 and not upd_date
-                and not file_prefix and not file_suffix):
+                and not file_prefix and not file_suffix
+                and not file_zero_name and not dup_variants):
             if not messagebox.askyesno("Ничего не изменится",
                 "Ни в одном имени не найдено указанных подстрок для замены.\n"
                 "Переименования не будет. Файлы и папки будут скопированы/перемещены\n"
@@ -4335,6 +5391,16 @@ class App:
             txt = "\n".join(warnings) + "\n\nПродолжить?"
             if not messagebox.askyesno("Подтверждение", txt): return
 
+        # --- Карта конфликтов «Обнулить имя до артикула» ------------------------
+        # Мини-отчёт перед операцией: где на одно имя (<артикул><расширение>)
+        # претендует больше одного файла. «Отмена» — операция не запускается.
+        if file_zero_name:
+            conflicts = self._zero_conflict_map(source_items, filters, file_filter_mode)
+            dlg = ZeroNameMapDialog(self.root, conflicts)
+            self.root.wait_window(dlg)
+            if not dlg.result:
+                return
+
         # Все tkinter-переменные снимаются ЗДЕСЬ, в главном потоке: Tkinter не
         # потокобезопасен, а раньше _editor_worker читал их из фонового потока
         # (риск `RuntimeError: main thread is not in main loop` и зависаний).
@@ -4363,6 +5429,11 @@ class App:
             'resize_w': resize_w,
             'resize_h': resize_h,
             'resize_dpi': resize_dpi,
+            'zero_name': file_zero_name,
+            'dup_variants': dup_variants,
+            'variant_suffixes': variant_suffixes,
+            'variant_prefix': variant_prefix,
+            'variant_delete_src': variant_delete_src,
             'src_label': ('отмеченное в скане' if self.editor_source.get() == 'scan'
                           else self.editor_manual_path.get()),
         }
@@ -4377,6 +5448,7 @@ class App:
         self.btn_stop_scan.config(state=tk.DISABLED)
         self.start_animation("Редактор")
         self.clear_log(self.log_edit)
+        self.last_editor_report = None
         self.progress.config(mode='determinate', value=0, maximum=100)
         self.lbl_progress.config(text="Подготовка...")
         threading.Thread(target=self._editor_worker,
@@ -4390,7 +5462,9 @@ class App:
                 'skipped_exists': 0, 'skipped_same': 0,
                 'resize_png': 0, 'resize_jpg': 0, 'resize_padded': 0,
                 'resize_psd': 0, 'resize_failed': 0,
-                'dup_files': 0}
+                'dup_files': 0,
+                'zero_renamed': 0, 'zero_conflict': 0, 'zero_same': 0,
+                'variant_files': 0, 'variant_source_deleted': 0}
         q = self.log_queue
 
         # Значения tkinter-переменных уже сняты в start_editor() (главный поток).
@@ -4423,6 +5497,12 @@ class App:
         resize_h = params.get('resize_h', 0) or 0
         resize_dpi = params.get('resize_dpi', 72) or 72
         duplicates_only = bool(params.get('duplicates_only', False))
+        # «Обнулить имя до артикула» и «Дублировать файл с суффиксами/префиксами».
+        zero_name = bool(params.get('zero_name', False))
+        dup_variants = bool(params.get('dup_variants', False))
+        variant_suffixes = list(params.get('variant_suffixes', []) or [])
+        variant_prefix = params.get('variant_prefix', '') or ''
+        variant_delete_src = bool(params.get('variant_delete_src', False))
 
         # --- ДУБЛИКАТЫ АРТИКУЛОВ ------------------------------------------------
         # Артикул — то же имя, что и для раскладки по папкам артикулов
@@ -4442,6 +5522,11 @@ class App:
 
         journal = {'timestamp': t0.strftime('%Y-%m-%d %H:%M:%S'),
                    'action': 'mixed', 'files': [], 'folders': [], 'deleted': []}
+        # Факты операции для СТРУКТУРЫ ОТЧЁТА (группы: дубликаты, _pr,
+        # одиночные, ошибки) — из неё строится текст отчёта, CSV и окно
+        # «Результаты операции. Дальнейшее действие».
+        entries = []
+        entries_lock = threading.Lock()
 
         q.put(("edit", f"=== РЕДАКТОР: {t0.strftime('%Y-%m-%d %H:%M:%S')} ==="))
         q.put(("edit", f"Источник: {src_label}"))
@@ -4462,6 +5547,15 @@ class App:
             q.put(("edit", f"Изменение размера: ВКЛ (ширина {resize_w or '—'}, "
                            f"высота {resize_h or '—'}, DPI {resize_dpi}); "
                            f"PSD не изменяется"))
+        if work_files and file_action != 'delete' and zero_name:
+            q.put(("edit", "Обнулить имя до артикула: ВКЛ (<артикул><расширение>; "
+                           "конфликтные имена пропускаются, «_2» не добавляется)"))
+        if work_files and file_action != 'delete' and dup_variants:
+            q.put(("edit", "Дублировать с суффиксами: ВКЛ ("
+                           + ", ".join(variant_suffixes)
+                           + (f"; префикс «{variant_prefix}»" if variant_prefix else "")
+                           + ("; исходный файл удаляется в корзину"
+                              if variant_delete_src else "; исходный остаётся") + ")"))
         if dup_pass:
             q.put(("edit", duplicates_log_line(dup_articles, dup_label)))
         if dup_pass and duplicates_only:
@@ -4554,7 +5648,13 @@ class App:
                                               file_prefix=file_prefix, file_suffix=file_suffix,
                                               resize=resize_on, resize_w=resize_w,
                                               resize_h=resize_h, resize_dpi=resize_dpi,
-                                              to_duplicates=duplicates_only)
+                                              to_duplicates=duplicates_only,
+                                              zero_name=zero_name,
+                                              dup_variants=dup_variants,
+                                              variant_suffixes=variant_suffixes,
+                                              variant_prefix=variant_prefix,
+                                              variant_delete_src=variant_delete_src,
+                                              entries=entries, entries_lock=entries_lock)
                                     for fn in filtered]
                             for _ in as_completed(futs):
                                 with lock:
@@ -4574,7 +5674,13 @@ class App:
                                                         file_prefix=file_prefix, file_suffix=file_suffix,
                                                         resize=resize_on, resize_w=resize_w,
                                                         resize_h=resize_h, resize_dpi=resize_dpi,
-                                                        to_duplicates=duplicates_only)
+                                                        to_duplicates=duplicates_only,
+                                                        zero_name=zero_name,
+                                                        dup_variants=dup_variants,
+                                                        variant_suffixes=variant_suffixes,
+                                                        variant_prefix=variant_prefix,
+                                                        variant_delete_src=variant_delete_src,
+                                                        entries=entries, entries_lock=entries_lock)
                                 done += 1
                                 if done % 10 == 0 or done == total_ops:
                                     q.put(("PROGRESS", (done, total_ops)))
@@ -4583,7 +5689,8 @@ class App:
                                               where, dst, skip, journal, stat, q,
                                               structure_only=structure_only,
                                               keep_struct=keep_struct,
-                                              upd_date=upd_date)
+                                              upd_date=upd_date,
+                                              entries=entries, entries_lock=entries_lock)
                     done += 1
                     if done % 10 == 0 or done == total_ops:
                         q.put(("PROGRESS", (done, total_ops)))
@@ -4640,6 +5747,37 @@ class App:
             q.put(("edit", f"Дубликаты: {len(dup_articles)} артикулов, "
                            f"{stat['dup_files']} файлов скопировано в "
                            f"{DUPLICATES_DIRNAME}/"))
+        if work_files and file_action != 'delete' and zero_name:
+            q.put(("edit", f"Обнуление имён: переименовано {stat['zero_renamed']}, "
+                           f"пропущено (конфликт) {stat['zero_conflict']}, "
+                           f"уже материнские {stat['zero_same']}"))
+        if work_files and file_action != 'delete' and dup_variants:
+            q.put(("edit", f"Дубликаты с суффиксами: создано копий "
+                           f"{stat['variant_files']}"
+                           + (f", исходных удалено {stat['variant_source_deleted']}"
+                              if variant_delete_src else "")))
+        q.put(("edit", "=" * 55))
+
+        # --- СТРУКТУРА ОТЧЁТА (группы по факту операции) --------------------
+        # Текст этого блока генерируется из структуры; она же уходит в CSV и
+        # в окно «Результаты операции. Дальнейшее действие».
+        zero_stats = None
+        if work_files and file_action != 'delete' and zero_name:
+            zero_stats = {'renamed': stat['zero_renamed'],
+                          'conflict': stat['zero_conflict'],
+                          'same': stat['zero_same']}
+        structure = build_editor_report(entries, zero_stats=zero_stats)
+        structure['interrupted'] = interrupted
+        structure['timestamp'] = t0.strftime('%Y-%m-%d %H:%M:%S')
+        self.last_editor_report = structure
+        q.put(("edit", ""))
+        q.put(("edit", "=" * 55))
+        report_lines = report_structure_lines(structure, REPORT_LINE_WIDTH)
+        if report_lines:
+            for text, tag in report_lines:
+                q.put(("edit", text, tag))
+        else:
+            q.put(("edit", "Групп для дальнейших действий нет."))
         q.put(("edit", "=" * 55))
 
         total_ok = stat['files_ok'] + stat['folders_ok']
@@ -4679,7 +5817,8 @@ class App:
 
     def _process_folder_item(self, rec, action, ren_from, ren_to, add_pos,
                              where, dst, skip, journal, stat, q,
-                             structure_only=False, keep_struct=True, upd_date=False):
+                             structure_only=False, keep_struct=True, upd_date=False,
+                             entries=None, entries_lock=None):
         src_folder = rec['folder_abs']
         rel_folder = rec['folder_rel']
         base = os.path.basename(src_folder)
@@ -4772,6 +5911,13 @@ class App:
         except Exception as e:
             stat['errors'] += 1
             q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
+            if entries is not None:
+                ent = make_report_entry(base, f"(папка) {rel_folder}",
+                                        action_label(action, where), "", None, str(e))
+                if entries_lock:
+                    with entries_lock: entries.append(ent)
+                else:
+                    entries.append(ent)
 
     def _create_folder_structure(self, src_folder, target, keep_struct=True,
                                  action='copy', upd_date=False):
@@ -4917,10 +6063,16 @@ class App:
                            normalize=False, norm_want=None,
                            group_by_article=False, file_prefix="", file_suffix="",
                            resize=False, resize_w=0, resize_h=0, resize_dpi=72,
-                           to_duplicates=False):
+                           to_duplicates=False, zero_name=False,
+                           dup_variants=False, variant_suffixes=None,
+                           variant_prefix="", variant_delete_src=False,
+                           entries=None, entries_lock=None):
         q = self.log_queue
         src_file = os.path.join(src_folder, fname)
         base, ext = os.path.splitext(fname)
+        # Артикул файла — нужен и для отчёта (группы «дубликаты» / «_pr» /
+        # «одиночные» / «ошибки»), и для «Обнулить имя до артикула».
+        article = article_folder_name(src_folder, fname, rel_folder)
         norm_error = None
         if normalize:
             # Нормализация номера: _1 -> _01, _001 -> _01, вариант (_02_2) сохраняется.
@@ -4942,16 +6094,36 @@ class App:
             new_base = f"{file_prefix}{new_base}{file_suffix}"
             new_name = new_base + ext
 
+        if zero_name:
+            # «Обнулить имя до артикула»: все хвосты отбрасываются —
+            # 67256_1.PNG / 67256_pr.PNG / 67256 1.PNG → 67256.PNG.
+            new_base = article
+            new_name = zero_name_target(fname, article)
+
         def inc(key, delta=1):
             if lock:
                 with lock: stat[key] += delta
             else: stat[key] += delta
+
+        # Запись факта операции в структуру отчёта
+        # (группы «дубликаты» / «_pr» / «одиночные» / «ошибки»).
+        def note(fname_new, target, size=None, error="", label=None):
+            if entries is None:
+                return
+            ent = make_report_entry(article, fname_new,
+                                    label or action_label(action, where),
+                                    target or "", size, error)
+            if entries_lock:
+                with entries_lock: entries.append(ent)
+            else:
+                entries.append(ent)
 
         try:
             if action == 'delete':
                 if not HAS_SEND2TRASH:
                     inc('errors')
                     q.put(("edit", f"[!] Удаление файла отменено (нет send2trash): {fname}"))
+                    note(fname, "", None, "удаление в Корзину недоступно (нет send2trash)")
                     return
                 send2trash(src_file)
                 inc('deleted')
@@ -4967,15 +6139,83 @@ class App:
                 q.put(("edit", f"[~] Пропущен файл: {fname} — {norm_error}"))
                 return
 
+            if dup_variants:
+                # «Дублировать файл с суффиксами/префиксами»: для каждого суффикса
+                # создаётся копия <префикс><имя><суффикс><расширение>, содержимое
+                # то же. Исходный файл остаётся, либо удаляется в Корзину, если
+                # включена галочка «Удалить исходный файл».
+                if not variant_suffixes:
+                    inc('errors')
+                    q.put(("edit", f"[!] Пропущен файл: {fname} — "
+                                   f"не заданы суффиксы для дублирования"))
+                    return
+                if where == "same":
+                    var_dir = src_folder
+                elif to_duplicates:
+                    var_dir = os.path.join(dst, DUPLICATES_DIRNAME)
+                    if group_by_article:
+                        var_dir = os.path.join(var_dir, article)
+                elif group_by_article:
+                    var_dir = os.path.join(dst, article)
+                elif keep_struct:
+                    var_dir = os.path.join(dst, rel_folder if rel_folder not in ("", ".") else "")
+                else:
+                    var_dir = dst
+                os.makedirs(var_dir, exist_ok=True)
+                made = 0
+                for sfx in variant_suffixes:
+                    vname = variant_name(variant_prefix, new_base, sfx, ext)
+                    vpath = os.path.join(var_dir, vname)
+                    if os.path.exists(vpath):
+                        inc('skipped_exists')
+                        q.put(("edit", f"[~] Пропущен дубликат: {vname} — уже существует"))
+                        continue
+                    res = self._write_target_file(src_file, vpath, fname, ext, 'copy',
+                                                  resize, resize_w, resize_h, resize_dpi,
+                                                  inc, q)
+                    if upd_date:
+                        set_file_times_now(vpath)
+                    made += 1
+                    inc('variant_files')
+                    if lock:
+                        with lock: journal['files'].append({'from': src_file, 'to': vpath})
+                    else:
+                        journal['files'].append({'from': src_file, 'to': vpath})
+                    note(vname, vpath, file_size_or_none(vpath), label='дублировать')
+                    q.put(("edit", f"[+] Дубликат: {fname} → {vname}{self._resize_note(res)}"))
+                if made:
+                    inc('files_ok')
+                if variant_delete_src:
+                    if not HAS_SEND2TRASH:
+                        inc('errors')
+                        q.put(("edit", f"[!] Исходный файл не удалён (нет send2trash): {fname}"))
+                    elif made:
+                        send2trash(src_file)
+                        inc('variant_source_deleted')
+                        if lock:
+                            with lock: journal['deleted'].append({'path': src_file})
+                        else:
+                            journal['deleted'].append({'path': src_file})
+                        q.put(("edit", f"[x] Исходный файл удалён в корзину: {fname}"))
+                return
+
             if where == "same":
+                if zero_name and new_name == fname:
+                    # Файл уже с именем-артикулом (67256.PNG) — не трогаем.
+                    inc('zero_same')
+                    q.put(("edit", f"[=] Уже материнское имя: {fname} — не изменяется"))
+                    return
                 if upd_date and new_name == fname:
                     try:
                         set_file_times_now(src_file)
                         inc('files_ok')
                         q.put(("edit", f"[~] Обновлена дата: {fname}"))
+                        note(fname, src_file, file_size_or_none(src_file),
+                             label='обновить дату')
                     except Exception as e:
                         inc('errors')
                         q.put(("edit", f"[!] ОШИБКА обновления даты {fname}: {e}"))
+                        note(fname, src_file, None, str(e))
                     return
 
                 if new_name == fname:
@@ -4993,11 +6233,17 @@ class App:
                     return
 
                 target_file = os.path.join(src_folder, new_name)
-                # При нормализации занятое имя — всегда пропуск (не перезаписываем чужой файл),
-                # даже если галочка «Пропускать существующие» снята.
-                if os.path.exists(target_file) and (skip or normalize):
-                    inc('skipped_exists')
-                    q.put(("edit", f"[~] Пропущен файл: {fname} — «{new_name}» уже существует"))
+                # При нормализации / обнулении имени занятое имя — всегда пропуск
+                # (не перезаписываем чужой файл), даже если галочка «Пропускать
+                # существующие» снята. При обнулении это ещё и «конфликт имён».
+                if os.path.exists(target_file) and (skip or normalize or zero_name):
+                    if zero_name:
+                        inc('zero_conflict')
+                        q.put(("edit", f"[~] Пропущен файл: {fname} — «{new_name}» "
+                                       f"уже существует (конфликт имён)"))
+                    else:
+                        inc('skipped_exists')
+                        q.put(("edit", f"[~] Пропущен файл: {fname} — «{new_name}» уже существует"))
                     return
                 res = self._write_target_file(src_file, target_file, fname, ext, action,
                                               resize, resize_w, resize_h, resize_dpi,
@@ -5006,10 +6252,13 @@ class App:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
                 inc('files_ok')
+                if zero_name: inc('zero_renamed')
                 if lock:
                     with lock: journal['files'].append({'from': src_file, 'to': target_file})
                 else:
                     journal['files'].append({'from': src_file, 'to': target_file})
+                note(new_name, target_file, file_size_or_none(target_file),
+                     label=('обнулить' if zero_name else None))
                 q.put(("edit", f"[+] Файл: {fname} → {new_name}{self._resize_note(res)}"))
             else:
                 if to_duplicates:
@@ -5031,9 +6280,14 @@ class App:
                 else:
                     target_file = os.path.join(dst, new_name)
                 os.makedirs(os.path.dirname(target_file), exist_ok=True)
-                if os.path.exists(target_file) and (skip or normalize):
-                    inc('skipped_exists')
-                    q.put(("edit", f"[~] Пропущен файл: {fname} — «{target_file}» уже существует"))
+                if os.path.exists(target_file) and (skip or normalize or zero_name):
+                    if zero_name:
+                        inc('zero_conflict')
+                        q.put(("edit", f"[~] Пропущен файл: {fname} — «{target_file}» "
+                                       f"уже существует (конфликт имён)"))
+                    else:
+                        inc('skipped_exists')
+                        q.put(("edit", f"[~] Пропущен файл: {fname} — «{target_file}» уже существует"))
                     return
                 res = self._write_target_file(src_file, target_file, fname, ext, action,
                                               resize, resize_w, resize_h, resize_dpi,
@@ -5044,14 +6298,21 @@ class App:
                 inc('files_ok')
                 if to_duplicates: inc('dup_files')
                 if new_name == fname: inc('not_renamed')
+                if zero_name:
+                    # Имя уже материнское — файл перенесён как есть (не переименовывался).
+                    if new_name == fname: inc('zero_same')
+                    else: inc('zero_renamed')
                 if lock:
                     with lock: journal['files'].append({'from': src_file, 'to': target_file})
                 else:
                     journal['files'].append({'from': src_file, 'to': target_file})
+                note(new_name, target_file, file_size_or_none(target_file),
+                     label=('обнулить' if zero_name else None))
                 q.put(("edit", f"[+] Файл: {fname} → {target_file}{self._resize_note(res)}"))
         except Exception as e:
             inc('errors')
             q.put(("edit", f"[!] ОШИБКА файла {fname}: {e}"))
+            note(fname, "", None, str(e))
 
     # ---------- Откат ----------
     def undo_last_operation(self):
@@ -5083,6 +6344,7 @@ class App:
         self.btn_scan.config(state=tk.DISABLED)
         self.btn_scan_settings.config(state=tk.DISABLED)
         self.start_animation("Откат")
+        self.last_editor_report = None
         self.log_message("edit", "")
         self.log_message("edit", f"=== ОТКАТ ОПЕРАЦИИ ОТ {j.get('timestamp', '?')} ===")
         threading.Thread(target=self._undo_worker, args=(j,), daemon=True).start()
