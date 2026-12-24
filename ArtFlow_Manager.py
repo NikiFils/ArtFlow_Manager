@@ -784,7 +784,7 @@ def collect_article_files(source_items, accept=None):
         rel = rec.get('folder_rel', '')
         for fname in rec.get('files', []) or []:
             path = os.path.join(folder_abs, fname)
-            if not os.path.isfile(path):
+            if not safe_isfile(path):
                 continue
             if accept is not None and not accept(path):
                 continue
@@ -887,6 +887,157 @@ def variant_name(prefix, stem, suffix, ext):
     return f"{prefix or ''}{stem}{suffix or ''}{ext}"
 
 
+# ---------- ДЛИННЫЕ ПУТИ (Windows, больше 260 символов) ----------
+# Windows по умолчанию не открывает пути длиннее 260 символов: os.path.exists,
+# os.path.isfile, send2trash, shutil падают с «WinError -2147024809: Параметр
+# задан неверно». Обход — префикс \\?\ (Windows long path support): путь
+# становится «сырым» путём Win32, и ограничение в 260 символов снимается.
+# Короткие пути возвращаются как есть — остальные режимы не меняются.
+LONG_PATH_LIMIT = 260
+LONG_PATH_ERROR_TEXT = ("Путь слишком длинный (WinError -2147024809). "
+                        "Сократите путь или включите поддержку длинных путей в Windows")
+
+
+def long_path(path):
+    """Вернуть путь с префиксом \\\\?\\, если он длиннее 260 символов.
+
+    C:\\...                → \\\\?\\C:\\...
+    \\\\server\\share\\...    → \\\\?\\UNC\\server\\share\\...
+    Короткий путь и путь, уже начинающийся с \\\\?\\, возвращаются как есть.
+    """
+    if not path:
+        return path
+    p = str(path)
+    if p.startswith("\\\\?\\"):
+        return p
+    try:
+        abs_p = os.path.abspath(p)
+    except (OSError, ValueError):
+        return p
+    if len(abs_p) <= LONG_PATH_LIMIT:
+        return p
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def strip_long_path(path):
+    """Снять префикс \\\\?\\ (обратное к long_path) — для путей из os.walk/scandir."""
+    p = str(path or "")
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def long_path_flag(path):
+    """True, если путь длиннее 260 символов (Windows может его не открыть)."""
+    try:
+        return len(os.path.abspath(str(path or ""))) > LONG_PATH_LIMIT
+    except (OSError, ValueError):
+        return False
+
+
+def is_long_path_error(exc):
+    """True, если исключение — ошибка длинного пути (WinError -2147024809)."""
+    if exc is None:
+        return False
+    code = getattr(exc, "winerror", None)
+    if code in (-2147024809, 87):            # 0x80070057 / ERROR_INVALID_PARAMETER
+        return True
+    text = str(exc)
+    return "2147024809" in text
+
+
+def safe_exists(path):
+    """os.path.exists с поддержкой длинных путей (никогда не падает)."""
+    try:
+        return os.path.exists(long_path(path))
+    except (OSError, ValueError):
+        return False
+
+
+def safe_isfile(path):
+    """os.path.isfile с поддержкой длинных путей (никогда не падает)."""
+    try:
+        return os.path.isfile(long_path(path))
+    except (OSError, ValueError):
+        return False
+
+
+def safe_isdir(path):
+    """os.path.isdir с поддержкой длинных путей (никогда не падает)."""
+    try:
+        return os.path.isdir(long_path(path))
+    except (OSError, ValueError):
+        return False
+
+
+def short_path_83(path):
+    """Короткое (8.3) имя пути через GetShortPathNameW. None, если не вышло."""
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        buf = ctypes.create_unicode_buffer(LONG_PATH_LIMIT * 4)
+        n = k32.GetShortPathNameW(str(path), buf, len(buf))
+        if not n or n >= len(buf):
+            return None
+        return buf.value or None
+    except Exception:
+        return None
+
+
+def safe_send2trash(path):
+    """Удалить файл/папку в Корзину Windows с поддержкой длинных путей.
+
+    send2trash идёт через оболочку Windows (IFileOperation), а она префикс \\?\\
+    снимает — поэтому одного long_path() мало. Порядок:
+      1) обычный send2trash(long_path(path));
+      2) если путь длинный и не вышло — короткое 8.3-имя (GetShortPathNameW);
+      3) иначе объект переносится во временную папку с коротким путём и
+         удаляется в Корзину уже оттуда (данные не теряются).
+    Возвращает True. Если не сработало ничего — поднимает исходную ошибку.
+    """
+    try:
+        send2trash(long_path(path))
+        return True
+    except Exception as first_err:
+        if not long_path_flag(path):
+            raise
+        short = short_path_83(path)
+        if short and len(short) < len(str(path)):
+            try:
+                send2trash(short)
+                return True
+            except Exception:
+                pass
+        tmp_root = os.path.join(
+            os.environ.get('TEMP') or os.environ.get('TMP') or os.getcwd(),
+            'artflow_trash')
+        try:
+            os.makedirs(tmp_root, exist_ok=True)
+        except OSError:
+            raise first_err
+        clean = str(path).rstrip('\\/')
+        base, ext = os.path.splitext(os.path.basename(clean))
+        tmp_dst = os.path.join(
+            tmp_root, f"af_{int(time.time() * 1000)}_{os.getpid()}{ext}")
+        try:
+            shutil.move(long_path(path), tmp_dst)
+        except Exception:
+            raise first_err
+        try:
+            send2trash(tmp_dst)
+        except Exception:
+            try:                                    # вернуть на место — не теряем файл
+                shutil.move(tmp_dst, long_path(path))
+            except Exception:
+                pass
+            raise first_err
+        return True
+
+
 # ---------- СТРУКТУРА ОТЧЁТА РЕДАКТОРА (группы, CSV, «Дальнейшее действие») ----------
 # Отчёт редактора собирается в СТРУКТУРУ (список групп по факту операции):
 # из неё генерируется текст отчёта, из неё же строится окно «Результаты
@@ -899,6 +1050,7 @@ REPORT_GROUP_TITLES = {
     'pr': 'Файлы _pr',
     'single': 'Одиночные',
     'zero': 'Обнуление имён',
+    'longpaths': 'Длинные пути',
     'errors': 'Ошибки',
 }
 REPORT_GROUP_TAGS = {                   # тег подсветки в ScrolledText
@@ -906,8 +1058,12 @@ REPORT_GROUP_TAGS = {                   # тег подсветки в ScrolledT
     'pr': 'duplicate',
     'single': 'success',
     'zero': 'success',
+    'longpaths': 'duplicate',           # жёлтый — предупреждение, не ошибка
     'errors': 'error',
 }
+# Группы «не для действий»: в них нет файлов в целевой папке — кнопки действий
+# в окне «Результаты операции» для них скрыты (только текст).
+REPORT_NO_ACTION_GROUPS = ('errors', 'longpaths')
 LOG_TAG_STYLES = {                      # цвета подсветки журналов
     'error': {'foreground': '#b91c1c'},                       # красный
     'success': {'foreground': '#15803d'},                     # зелёный
@@ -924,8 +1080,8 @@ def is_pr_file(fname):
 def file_size_or_none(path):
     """Размер файла в байтах или None, если файл недоступен."""
     try:
-        return os.path.getsize(path)
-    except OSError:
+        return os.path.getsize(long_path(path))
+    except (OSError, ValueError):
         return None
 
 
@@ -945,6 +1101,11 @@ def make_report_entry(article, fname, action, target="", size=None, error=""):
             'size': size, 'error': str(error or "")}
 
 
+def is_long_path_entry(entry):
+    """True, если строка отчёта — ошибка длинного пути (WinError -2147024809)."""
+    return LONG_PATH_ERROR_TEXT in str((entry or {}).get('error', ''))
+
+
 def build_editor_report(entries, zero_stats=None):
     """Собрать структуру отчёта из фактов операции (entries — make_report_entry()).
 
@@ -954,12 +1115,17 @@ def build_editor_report(entries, zero_stats=None):
       single     — артикул ровно с одним файлом;
       zero       — итог «Обнулить имя до артикула» (только если опция была включена):
                    {'renamed': X, 'conflict': Y, 'same': Z} — группа-текст без файлов;
-      errors     — файлы с ошибкой.
+      longpaths  — файлы, до которых не достучаться из-за длинного пути
+                   (WinError -2147024809): отдельная группа, НЕ «Ошибки»;
+      errors     — файлы с прочей ошибкой.
     Пустых групп в структуре нет: чего не было — того нет.
     """
     entries = list(entries or [])
     ok = [e for e in entries if not e.get('error')]
     errors = [e for e in entries if e.get('error')]
+    # Длинные пути — отдельная группа (предупреждение), не «Ошибки».
+    long_errors = [e for e in errors if is_long_path_entry(e)]
+    errors = [e for e in errors if not is_long_path_entry(e)]
     by_article = {}
     for e in ok:
         by_article.setdefault(e.get('article', '_'), []).append(e)
@@ -990,10 +1156,13 @@ def build_editor_report(entries, zero_stats=None):
                                      f'Переименовано: {z_ren}',
                                      f'Пропущено (конфликт): {z_con}',
                                      f'Уже материнские: {z_same}']})
+    if long_errors:
+        groups.append(_group('longpaths', long_errors))
     if errors:
         groups.append(_group('errors', errors))
     return {'groups': groups, 'entries': entries, 'articles': len(by_article),
-            'files': len(ok), 'errors': len(errors), 'interrupted': False}
+            'files': len(ok), 'errors': len(errors),
+            'long_paths': len(long_errors), 'interrupted': False}
 
 
 def wrap_report_line(text, width=REPORT_LINE_WIDTH, indent="    "):
@@ -1064,7 +1233,8 @@ def report_structure_lines(structure, width=REPORT_LINE_WIDTH):
             for ln in g['lines']:
                 lines.extend((w, tag) for w in wrap_report_line(ln, width))
             continue
-        if g.get('key') == 'errors':
+        if g.get('key') in REPORT_NO_ACTION_GROUPS:
+            # «Ошибки» и «Длинные пути» — строки-ошибки, файлов в целевой папке нет.
             lines.append((f"{g.get('title')}: {len(items)}", tag))
             for e in items[:200]:
                 text = f"  [!] {e.get('file', '')} — {e.get('error', '')}"
@@ -1105,11 +1275,11 @@ def write_report_csv(structure, path):
 
 def unique_path(path):
     """Свободное имя: «f.png» → «f (2).png», если файл уже существует."""
-    if not os.path.exists(path):
+    if not safe_exists(path):
         return path
     base, ext = os.path.splitext(path)
     i = 2
-    while os.path.exists(f"{base} ({i}){ext}"):
+    while safe_exists(f"{base} ({i}){ext}"):
         i += 1
     return f"{base} ({i}){ext}"
 
@@ -1136,25 +1306,27 @@ def apply_group_action(items, action, dst_dir=None):
         if not dst_dir:
             return 0, ["не указана папка назначения"]
         try:
-            os.makedirs(dst_dir, exist_ok=True)
+            os.makedirs(long_path(dst_dir), exist_ok=True)
         except Exception as e:
             return 0, [f"не удалось создать папку {dst_dir}: {e}"]
     for p in targets:
         try:
-            if not os.path.exists(p):
+            if not safe_exists(p):
                 errors.append(f"нет файла: {p}")
                 continue
             if action == 'copy':
-                shutil.copy2(p, unique_path(os.path.join(dst_dir, os.path.basename(p))))
+                shutil.copy2(long_path(p),
+                             long_path(unique_path(os.path.join(dst_dir, os.path.basename(p)))))
                 done += 1
             elif action == 'move':
-                shutil.move(p, unique_path(os.path.join(dst_dir, os.path.basename(p))))
+                shutil.move(long_path(p),
+                            long_path(unique_path(os.path.join(dst_dir, os.path.basename(p)))))
                 done += 1
             elif action == 'delete':
                 if not HAS_SEND2TRASH:
                     errors.append(f"удаление в Корзину недоступно (нет send2trash): {p}")
                     continue
-                send2trash(p)
+                safe_send2trash(p)
                 done += 1
             else:
                 errors.append(f"неизвестное действие: {action}")
@@ -1212,6 +1384,9 @@ def resize_image_file(src_path, dst_path, width=0, height=0, dpi=72):
     """
     if not HAS_PIL:
         return {'ok': False, 'error': 'не установлена библиотека Pillow'}
+    # Длинные пути (>260 символов) — с префиксом \\?\ (Windows long path support).
+    src_path = long_path(src_path)
+    dst_path = long_path(dst_path)
     kind = 'png' if os.path.splitext(dst_path)[1].lower() == '.png' else 'jpg'
     W, H = parse_px(width), parse_px(height)
     if W <= 0 and H <= 0:
@@ -1265,7 +1440,7 @@ def resize_image_file(src_path, dst_path, width=0, height=0, dpi=72):
                     'size': (canvas if padded else out.size), 'padded': padded}
     except Exception as e:
         try:
-            if os.path.exists(dst_path):
+            if safe_exists(dst_path):
                 os.remove(dst_path)
         except OSError:
             pass
@@ -1521,9 +1696,10 @@ def set_file_times_now(path):
     «Изменён» и «Доступ», а «Создан» Windows не даёт изменить.
     """
     ts = time.time()
-    if _win_set_file_times(path, ts):
+    lp = long_path(path)                 # длинный путь — с префиксом \\?\
+    if _win_set_file_times(lp, ts):
         return
-    os.utime(path, (ts, ts))
+    os.utime(lp, (ts, ts))
 
 
 # ============================================================
@@ -2176,7 +2352,7 @@ class ArticleListDialog(tk.Toplevel):
         self.column_var = tk.StringVar(value=self.list_settings.get('column', 'A') or 'A')
         self._build(); self._load(current_list)
         # Если в настройках сохранён Excel-файл — показать его листы и выбор
-        if self.xlsx_file and os.path.exists(self.xlsx_file) and HAS_OPENPYXL:
+        if self.xlsx_file and safe_exists(self.xlsx_file) and HAS_OPENPYXL:
             try:
                 self._show_xlsx_sheets(self.xlsx_file)
                 for i, name in enumerate(self.xlsx_sheets):
@@ -2446,7 +2622,7 @@ class ArticleListDialog(tk.Toplevel):
 
     def _reload_xlsx(self):
         """Прочитать артикулы из Excel по текущему выбору листов и колонок."""
-        if not self.xlsx_file or not os.path.exists(self.xlsx_file):
+        if not self.xlsx_file or not safe_exists(self.xlsx_file):
             messagebox.showinfo('Excel', 'Сначала выберите файл .xlsx кнопкой «📗 .xlsx».')
             return
         settings = self._collect_xlsx_settings()
@@ -2552,7 +2728,7 @@ class ArticleListDialog(tk.Toplevel):
                 f'В списке {len(items)} артикулов.\nРежим «Содержит» может работать медленно.\n\nПродолжить?'):
                 return
         # выбор листов/колонок сохраняем только когда список реально из Excel
-        if self.xlsx_file and os.path.exists(self.xlsx_file):
+        if self.xlsx_file and safe_exists(self.xlsx_file):
             self.list_settings = self._collect_xlsx_settings()
         else:
             self.list_settings = normalize_article_list_settings({})
@@ -2949,6 +3125,7 @@ class OperationResultsDialog(tk.Toplevel):
         ('delete', "Удалить (в корзину)"),
         ('leave', "Оставить без изменений"),
     )
+    ERROR_ROWS_LIMIT = 50                  # строк ошибок на группу в окне
 
     def __init__(self, parent, structure, on_close=None):
         super().__init__(parent)
@@ -2956,10 +3133,12 @@ class OperationResultsDialog(tk.Toplevel):
         self.structure = structure or {'groups': []}
         self.on_close = on_close
         self.group_rows = {}
+        self.error_labels = []             # тексты ошибок — перенос по ширине окна
         self.lbl_empty = None
         self.lbl_status = None
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Configure>", self._on_configure)
         self.update_idletasks()
         try:
             w = min(1180, max(760, self.winfo_reqwidth() + 20))
@@ -2997,14 +3176,31 @@ class OperationResultsDialog(tk.Toplevel):
                          font=("Segoe UI", 9), fg="#222", justify=tk.LEFT,
                          anchor=tk.W).pack(side=tk.LEFT, padx=8, pady=6)
                 continue
-            if key == 'errors':
-                cnt = f"{len(items)}"
-            else:
-                n_art = len({e.get('article', '') for e in items})
-                cnt = f"{n_art} арт., {len(items)} {files_word(len(items))}"
+            if key in REPORT_NO_ACTION_GROUPS:
+                # «Ошибки» / «Длинные пути»: файлов в целевой папке НЕТ — кнопки
+                # действий («Скопировать / Переместить / Удалить») скрыты,
+                # показывается только текст ошибок.
+                lbl = tk.Label(row, text=f"{g.get('title', key)} — {len(items)}",
+                               font=("Segoe UI", 9, "bold"), fg="#b91c1c",
+                               anchor=tk.W, justify=tk.LEFT)
+                lbl.pack(anchor=tk.W, padx=8, pady=(6, 0))
+                body = "\n".join(
+                    f"  [!] {e.get('file', '')} — {e.get('error', '')}"
+                    for e in items[:self.ERROR_ROWS_LIMIT])
+                if len(items) > self.ERROR_ROWS_LIMIT:
+                    body += f"\n  … ещё {len(items) - self.ERROR_ROWS_LIMIT}"
+                txt = tk.Label(row, text=body, font=("Segoe UI", 9), fg="#333",
+                               anchor=tk.W, justify=tk.LEFT)
+                txt.pack(anchor=tk.W, padx=8, pady=(2, 6))
+                self.error_labels.append(txt)
+                self.group_rows[key] = {'label': lbl, 'buttons': {},
+                                        'items': items,
+                                        'title': g.get('title', key)}
+                continue
+            n_art = len({e.get('article', '') for e in items})
+            cnt = f"{n_art} арт., {len(items)} {files_word(len(items))}"
             lbl = tk.Label(row, text=f"{g.get('title', key)} — {cnt}",
-                           font=("Segoe UI", 9, "bold"),
-                           fg=("#b91c1c" if key == 'errors' else "#222"))
+                           font=("Segoe UI", 9, "bold"), fg="#222")
             lbl.pack(side=tk.LEFT, padx=8, pady=6)
             box = tk.Frame(row); box.pack(side=tk.RIGHT)
             buttons = {}
@@ -3018,6 +3214,17 @@ class OperationResultsDialog(tk.Toplevel):
         self.lbl_status = tk.Label(pad, text="", fg="#555", anchor=tk.W, justify=tk.LEFT)
         self.lbl_status.pack(fill=tk.X, pady=(6, 0))
         tk.Button(pad, text="Закрыть", command=self._close).pack(anchor=tk.E, pady=(6, 0))
+
+    def _on_configure(self, event=None):
+        """Ширина окна изменилась — переносим длинные строки ошибок по ширине."""
+        try:
+            width = event.width if event is not None else self.winfo_width()
+        except Exception:
+            return
+        wrap = max(320, int(width) - 80)
+        for lbl in self.error_labels:
+            try: lbl.config(wraplength=wrap)
+            except Exception: pass
 
     # ---------- кнопки ----------
     def _on_action(self, group_key, action):
@@ -3043,6 +3250,10 @@ class OperationResultsDialog(tk.Toplevel):
             return 0, [f"нет группы: {group_key}"]
         if action == 'leave':
             return 0, []
+        if group_key in REPORT_NO_ACTION_GROUPS:
+            # «Ошибки» / «Длинные пути»: файлов в целевой папке нет, кнопки
+            # действий для этих групп скрыты — и само действие не выполняется.
+            return 0, [f"действия для группы «{row.get('title', group_key)}» недоступны"]
         items = row.get('items') or []
         if action == 'delete':
             if not messagebox.askyesno(
@@ -3523,6 +3734,106 @@ class App:
     def _left_wheel_off(self, event=None):
         self.left_canvas.unbind_all("<MouseWheel>")
 
+    # ---------- Адаптивный блок «Дублировать файл с суффиксами/префиксами» ----------
+    def _on_variant_configure(self, event=None):
+        """Ширина блока изменилась (окно сузили/расширили) — перестроить поля."""
+        self._reflow_variant_block(getattr(event, 'width', None))
+
+    def _variant_widths(self):
+        """Ширины (px), которые нужны полям блока в разных раскладках."""
+        try:
+            w = {
+                'lbl_s': self.lbl_variant_suffixes.winfo_reqwidth(),
+                'ent_s': self.entry_variant_suffixes.winfo_reqwidth(),
+                'lbl_p': self.lbl_variant_prefix.winfo_reqwidth(),
+                'ent_p': self.entry_variant_prefix.winfo_reqwidth(),
+                'chk': self.chk_variant_delete_src.winfo_reqwidth(),
+            }
+        except Exception:
+            return None
+        w['wide'] = w['lbl_s'] + w['ent_s'] + w['lbl_p'] + w['ent_p'] + w['chk'] + 44
+        w['mid'] = w['lbl_s'] + w['ent_s'] + w['lbl_p'] + w['ent_p'] + 24
+        w['narrow'] = max(w['lbl_s'] + w['ent_s'], w['lbl_p'] + w['ent_p'],
+                          w['chk']) + 16
+        return w
+
+    def _reflow_variant_block(self, width=None):
+        """Разложить поля блока «Дублировать файл …» по фактической ширине.
+
+        Три вида (выбирается по ширине блока):
+          wide   — «Суффиксы» и «Префикс» + галочка «Удалить исходный файл»
+                   в одну строку (как было раньше);
+          mid    — «Суффиксы» и «Префикс» в одну строку, галочка под ними;
+          narrow — «Суффиксы», «Префикс» и галочка — каждый на своей строке.
+        Текст галочки и подсказка переносятся (wraplength) — за правый край
+        окна ничего не уезжает.
+        """
+        widths = self._variant_widths()
+        if not widths:
+            return
+        if width is None:
+            try:
+                width = self.variant_inner.winfo_width()
+            except Exception:
+                width = 0
+        if not width or width <= 1:
+            width = widths['wide']               # окно ещё не показано — минимум
+        if width >= widths['wide']:
+            mode = 'wide'
+        elif width >= widths['mid']:
+            mode = 'mid'
+        else:
+            mode = 'narrow'
+        if mode != self._variant_mode:
+            self._variant_mode = mode
+            widgets = (self.lbl_variant_suffixes, self.entry_variant_suffixes,
+                       self.lbl_variant_prefix, self.entry_variant_prefix,
+                       self.chk_variant_delete_src)
+            for wdg in widgets:
+                wdg.grid_forget()
+            for col in range(5):
+                self.variant_inner.columnconfigure(col, weight=0)
+            self.variant_inner.columnconfigure(1, weight=1)
+            if mode == 'wide':
+                self.variant_inner.columnconfigure(3, weight=1)
+                self.lbl_variant_suffixes.grid(row=0, column=0, sticky="w")
+                self.entry_variant_suffixes.grid(row=0, column=1, sticky="ew",
+                                                 padx=(4, 10))
+                self.lbl_variant_prefix.grid(row=0, column=2, sticky="w")
+                self.entry_variant_prefix.grid(row=0, column=3, sticky="ew",
+                                               padx=(4, 10))
+                self.chk_variant_delete_src.grid(row=0, column=4, sticky="w")
+            elif mode == 'mid':
+                self.variant_inner.columnconfigure(3, weight=1)
+                self.lbl_variant_suffixes.grid(row=0, column=0, sticky="w")
+                self.entry_variant_suffixes.grid(row=0, column=1, sticky="ew",
+                                                 padx=(4, 10))
+                self.lbl_variant_prefix.grid(row=0, column=2, sticky="w")
+                self.entry_variant_prefix.grid(row=0, column=3, sticky="ew",
+                                               padx=(4, 0))
+                self.chk_variant_delete_src.grid(row=1, column=0, columnspan=4,
+                                                 sticky="w", pady=(2, 0))
+            else:
+                self.lbl_variant_suffixes.grid(row=0, column=0, sticky="w")
+                self.entry_variant_suffixes.grid(row=0, column=1, sticky="ew",
+                                                 padx=(4, 0))
+                self.lbl_variant_prefix.grid(row=1, column=0, sticky="w", pady=(2, 0))
+                self.entry_variant_prefix.grid(row=1, column=1, sticky="ew",
+                                               padx=(4, 0), pady=(2, 0))
+                self.chk_variant_delete_src.grid(row=2, column=0, columnspan=2,
+                                                 sticky="w", pady=(2, 0))
+        # Текст галочки и подсказка — с переносом по ширине (иначе уезжают за край)
+        try:
+            ind = self.lbl_variant_indent.winfo_reqwidth()
+        except Exception:
+            ind = 0
+        avail = max(180, int(width) + ind - 16)
+        try:
+            self.chk_file_duplicate_variants.config(wraplength=max(120, avail - 26))
+            self.lbl_variant_hint.config(wraplength=max(120, avail - 4))
+        except Exception:
+            pass
+
     def _build_editor_block(self, parent):
         box = tk.LabelFrame(parent, text=" Редактор ",
                             font=("Segoe UI", 9, "bold"), fg="#2e7d32",
@@ -3782,12 +4093,17 @@ class App:
             fg="#888", font=("Segoe UI", 8), anchor=tk.W)
         self.lbl_zero_hint.pack(side=tk.LEFT, padx=(12, 0))
         # --- Дублировать файл с суффиксами/префиксами ---
+        # Блок АДАПТИВНЫЙ: поля «Суффиксы / Префикс / Удалить исходный файл»
+        # перестраиваются под ширину окна (см. _reflow_variant_block) — при
+        # сужении окна уходят на следующую строку, а не за правый край.
         row_ffdup = tk.Frame(box_ff); row_ffdup.pack(fill=tk.X, pady=(3, 0))
-        tk.Label(row_ffdup, text="", width=15).pack(side=tk.LEFT)
+        self.lbl_variant_indent = tk.Label(row_ffdup, text="", width=15)
+        self.lbl_variant_indent.pack(side=tk.LEFT, anchor=tk.N)
         self.chk_file_duplicate_variants = tk.Checkbutton(row_ffdup,
             text="Дублировать файл с суффиксами/префиксами",
-            variable=self.file_duplicate_variants, command=self.update_editor_state)
-        self.chk_file_duplicate_variants.pack(side=tk.LEFT)
+            variable=self.file_duplicate_variants, command=self.update_editor_state,
+            anchor=tk.W, justify=tk.LEFT)
+        self.chk_file_duplicate_variants.pack(side=tk.LEFT, anchor=tk.W)
         self._tt(self.chk_file_duplicate_variants,
                  "Для каждого файла создаются копии с указанными суффиксами:\n"
                  "   суффиксы _01, _pr  →  67246_01.png, 67246_pr.png\n"
@@ -3795,35 +4111,47 @@ class App:
                  "Содержимое копий одинаковое (как у исходного файла).\n"
                  "Суффиксы перечисляются через запятую.\n"
                  "Работает вместе с ресайзом и раскладкой по артикулам.")
-        tk.Label(row_ffdup, text="Суффиксы (через запятую):").pack(side=tk.LEFT, padx=(10, 0))
-        self.entry_variant_suffixes = tk.Entry(row_ffdup,
+        self.frame_variant_fields = tk.Frame(box_ff)
+        self.frame_variant_fields.pack(fill=tk.X, pady=(1, 0))
+        self.lbl_variant_fields_indent = tk.Label(self.frame_variant_fields,
+                                                  text="", width=15)
+        self.lbl_variant_fields_indent.pack(side=tk.LEFT, anchor=tk.N)
+        self.variant_inner = tk.Frame(self.frame_variant_fields)
+        self.variant_inner.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.lbl_variant_suffixes = tk.Label(self.variant_inner,
+                                             text="Суффиксы (через запятую):",
+                                             anchor=tk.W, justify=tk.LEFT)
+        self.entry_variant_suffixes = tk.Entry(self.variant_inner,
             textvariable=self.file_variant_suffixes, width=18)
-        self.entry_variant_suffixes.pack(side=tk.LEFT, padx=4)
         self._bind_entry(self.entry_variant_suffixes)
         self._tt(self.entry_variant_suffixes,
                  "Суффиксы копий через запятую. Например:  _01, _pr\n"
                  "Пусто — операция не выполняется.")
-        tk.Label(row_ffdup, text="Префикс (опционально):").pack(side=tk.LEFT, padx=(8, 0))
-        self.entry_variant_prefix = tk.Entry(row_ffdup,
+        self.lbl_variant_prefix = tk.Label(self.variant_inner,
+                                           text="Префикс (опционально):",
+                                           anchor=tk.W, justify=tk.LEFT)
+        self.entry_variant_prefix = tk.Entry(self.variant_inner,
             textvariable=self.file_variant_prefix, width=8)
-        self.entry_variant_prefix.pack(side=tk.LEFT, padx=4)
         self._bind_entry(self.entry_variant_prefix)
         self._tt(self.entry_variant_prefix,
                  "Добавляется в НАЧАЛО имени каждой копии.\n"
                  "Например:  new_   →   new_67246_01.png")
-        self.chk_variant_delete_src = tk.Checkbutton(row_ffdup,
+        self.chk_variant_delete_src = tk.Checkbutton(self.variant_inner,
             text="Удалить исходный файл",
             variable=self.file_variant_delete_src, command=self.update_editor_state)
-        self.chk_variant_delete_src.pack(side=tk.LEFT, padx=(10, 0))
         self._tt(self.chk_variant_delete_src,
                  "После создания копий исходный файл удаляется\n"
                  "в Корзину Windows (send2trash).")
+        self._variant_mode = None
+        self.variant_inner.bind("<Configure>", self._on_variant_configure)
+        self._reflow_variant_block()
         row_ffdup2 = tk.Frame(box_ff); row_ffdup2.pack(fill=tk.X, pady=(1, 0))
-        tk.Label(row_ffdup2, text="", width=15).pack(side=tk.LEFT)
+        self.lbl_variant_hint_indent = tk.Label(row_ffdup2, text="", width=15)
+        self.lbl_variant_hint_indent.pack(side=tk.LEFT, anchor=tk.N)
         self.lbl_variant_hint = tk.Label(row_ffdup2,
             text=("Для каждого файла создаются копии с указанными суффиксами "
                   "(например, 67246_01.png, 67246_pr.png). Содержимое одинаковое"),
-            fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+            fg="#888", font=("Segoe UI", 8), anchor=tk.W, justify=tk.LEFT)
         self.lbl_variant_hint.pack(side=tk.LEFT)
         row_ffi = tk.Frame(box_ff); row_ffi.pack(fill=tk.X, pady=(2, 0))
         tk.Label(row_ffi, text="", width=15).pack(side=tk.LEFT)
@@ -4319,7 +4647,7 @@ class App:
             folder_name = os.path.basename(os.path.normpath(rec['folder_abs']))
             for fname in rec.get('files', []):
                 src_file = os.path.join(rec['folder_abs'], fname)
-                if not os.path.isfile(src_file):
+                if not safe_isfile(src_file):
                     n_missing += 1
                     continue
                 if (self.file_filter_mode.get() == "filtered"
@@ -4335,7 +4663,7 @@ class App:
                     n_same += 1
                     if len(lines) < LIMIT:
                         lines.append(f"  [=] {fname}  →  {new_name}   (без изменений)")
-                elif os.path.exists(os.path.join(rec['folder_abs'], new_name)):
+                elif safe_exists(os.path.join(rec['folder_abs'], new_name)):
                     n_exists += 1
                     if len(lines) < LIMIT:
                         lines.append(f"  [!] {fname}  →  {new_name}   (уже существует — будет пропущен)")
@@ -4737,7 +5065,7 @@ class App:
     # ---------- Сканирование ----------
     def start_scan(self):
         path = self.path_var.get().strip().strip('"').strip("'")
-        if not path or not os.path.exists(path):
+        if not path or not safe_exists(path):
             messagebox.showerror("Ошибка", "Выберите существующую папку"); return
         if self.is_processing: return
         self.is_processing = True; self.stop_requested = False
@@ -4770,7 +5098,7 @@ class App:
         als = normalize_article_list_settings(st.get('article_list_settings', {}))
         if use_list and als.get('file'):
             fp = als['file']
-            if os.path.exists(fp):
+            if safe_exists(fp):
                 try:
                     file_mtime = os.path.getmtime(fp)
                     changed = abs(file_mtime - float(als.get('file_mtime') or 0)) > 1e-6
@@ -4823,7 +5151,7 @@ class App:
             # Имя папки нужно ДО чтения файлов: в числовом режиме оно якорь артикула
             folder_name = os.path.basename(os.path.normpath(abs_path))
             try:
-                with os.scandir(abs_path) as it:
+                with os.scandir(long_path(abs_path)) as it:
                     dirs, main_a, cmp_a, all_files = [], set(), set(), []
                     file_hits = []      # файлы, чей артикул есть в списке (режим «файлы»)
                     for entry in it:
@@ -5042,7 +5370,7 @@ class App:
         while stack:
             abs_path, rel_path = stack.pop()
             try:
-                with os.scandir(abs_path) as it:
+                with os.scandir(long_path(abs_path)) as it:
                     dirs, files = [], []
                     for entry in it:
                         try:
@@ -5184,7 +5512,7 @@ class App:
             return items, None
         else:
             manual = self.editor_manual_path.get().strip().strip('"').strip("'")
-            if not manual or not os.path.exists(manual):
+            if not manual or not safe_exists(manual):
                 return None, "Укажите существующую папку-источник"
             items = self._collect_items_from_path(manual)
             # «Папка вручную» + «Обрабатывать файлы» + фильтр по списку артикулов:
@@ -5378,7 +5706,7 @@ class App:
                 dst = self.editor_dest_path.get().strip().strip('"').strip("'")
                 if not dst:
                     messagebox.showerror("Ошибка", "Укажите целевую папку"); return
-                try: os.makedirs(dst, exist_ok=True)
+                try: os.makedirs(long_path(dst), exist_ok=True)
                 except Exception as e:
                     messagebox.showerror("Ошибка", f"Не удалось создать целевую папку:\n{e}"); return
 
@@ -5458,6 +5786,7 @@ class App:
     def _editor_worker(self, source_items, filters, params, normalize=False, norm_want=None):
         t0 = datetime.datetime.now()
         stat = {'files_ok': 0, 'folders_ok': 0, 'errors': 0, 'deleted': 0,
+                'long_path': 0,
                 'not_renamed': 0, 'skipped_no_match': 0, 'skipped_no_number': 0,
                 'skipped_exists': 0, 'skipped_same': 0,
                 'resize_png': 0, 'resize_jpg': 0, 'resize_padded': 0,
@@ -5571,7 +5900,7 @@ class App:
             if work_files and not (work_folders and folder_action == 'delete'):
                 for fname in rec.get('files', []):
                     src_file = os.path.join(rec['folder_abs'], fname)
-                    if not os.path.isfile(src_file): continue
+                    if not safe_isfile(src_file): continue
                     if file_filter_mode == 'filtered' and not self._file_matches_filters(src_file, filters):
                         continue
                     if duplicates_only and article_folder_name(
@@ -5626,7 +5955,7 @@ class App:
                     filtered = []
                     for fname in file_names:
                         src_file = os.path.join(src_folder, fname)
-                        if not os.path.isfile(src_file): continue
+                        if not safe_isfile(src_file): continue
                         if file_filter_mode == 'filtered' and not self._file_matches_filters(src_file, filters):
                             continue
                         filtered.append(fname)
@@ -5723,6 +6052,10 @@ class App:
             q.put(("edit", f"  из них без переименования: {stat['not_renamed']}"))
         q.put(("edit", f"Удалено: {stat['deleted']}"))
         q.put(("edit", f"Ошибок: {stat['errors']}"))
+        if stat.get('long_path', 0) > 0:
+            # Длинные пути — не «Ошибки», а отдельная группа отчёта «Длинные пути».
+            q.put(("edit", f"Длинные пути (WinError -2147024809): {stat['long_path']} — "
+                           f"пропущено, см. группу «Длинные пути» в отчёте"))
         total_skip = (stat['skipped_no_match'] + stat['skipped_no_number']
                       + stat['skipped_exists'] + stat['skipped_same'])
         q.put(("edit", f"Пропущено всего: {total_skip}"))
@@ -5833,7 +6166,7 @@ class App:
                     stat['errors'] += 1
                     q.put(("edit", f"[!] Удаление папки отменено (нет send2trash): {rel_folder}"))
                     return
-                send2trash(src_folder)
+                safe_send2trash(src_folder)
                 stat['deleted'] += 1
                 journal['deleted'].append({'path': src_folder})
                 q.put(("edit", f"[x] Удалена папка: {rel_folder}"))
@@ -5849,12 +6182,12 @@ class App:
                         q.put(("edit", f"[~] Пропущена папка: {base} — имя не изменилось"))
                     return
                 new_path = os.path.join(os.path.dirname(src_folder), new_name)
-                if os.path.exists(new_path) and skip:
+                if safe_exists(new_path) and skip:
                     stat['skipped_exists'] += 1
                     q.put(("edit", f"[~] Пропущена папка: {base} — «{new_name}» уже существует"))
                     return
-                if action == 'move': shutil.move(src_folder, new_path)
-                else: shutil.copytree(src_folder, new_path)
+                if action == 'move': shutil.move(long_path(src_folder), long_path(new_path))
+                else: shutil.copytree(long_path(src_folder), long_path(new_path))
                 if upd_date:
                     self._apply_tree_times_now(new_path, tree_files)
                 stat['folders_ok'] += 1
@@ -5893,12 +6226,12 @@ class App:
                     else:
                         q.put(("edit", f"[+] Создана структура папки: {base} → {new_name}  ({target})"))
                     return
-                if os.path.exists(target) and skip:
+                if safe_exists(target) and skip:
                     stat['skipped_exists'] += 1
                     q.put(("edit", f"[~] Пропущена папка: {base} — «{target}» уже существует"))
                     return
-                if action == 'move': shutil.move(src_folder, target)
-                else: shutil.copytree(src_folder, target, dirs_exist_ok=True)
+                if action == 'move': shutil.move(long_path(src_folder), long_path(target))
+                else: shutil.copytree(long_path(src_folder), long_path(target), dirs_exist_ok=True)
                 if upd_date:
                     self._apply_tree_times_now(target, tree_files)
                 stat['folders_ok'] += 1
@@ -5909,11 +6242,18 @@ class App:
                 else:
                     q.put(("edit", f"[+] Папка: {base} → {new_name}  ({target})"))
         except Exception as e:
-            stat['errors'] += 1
-            q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
+            if is_long_path_error(e):
+                # Длинный путь — отдельная группа отчёта «Длинные пути», не «Ошибки».
+                stat['long_path'] = stat.get('long_path', 0) + 1
+                q.put(("edit", f"[!] Путь слишком длинный — папка пропущена: {rel_folder}"))
+                err_text = LONG_PATH_ERROR_TEXT
+            else:
+                stat['errors'] += 1
+                q.put(("edit", f"[!] ОШИБКА папки {rel_folder}: {e}"))
+                err_text = str(e)
             if entries is not None:
                 ent = make_report_entry(base, f"(папка) {rel_folder}",
-                                        action_label(action, where), "", None, str(e))
+                                        action_label(action, where), "", None, err_text)
                 if entries_lock:
                     with entries_lock: entries.append(ent)
                 else:
@@ -5937,25 +6277,27 @@ class App:
 
         Возвращает число обработанных файлов из подпапок.
         """
-        os.makedirs(target, exist_ok=True)
+        os.makedirs(long_path(target), exist_ok=True)
         if not keep_struct:
             return 0
         nested = 0
-        for dirpath, _dirnames, filenames in os.walk(src_folder):
+        # os.walk по long_path: дерево глубже 260 символов тоже обходится.
+        for dirpath, _dirnames, filenames in os.walk(long_path(src_folder)):
+            dirpath = strip_long_path(dirpath)
             rel = os.path.relpath(dirpath, src_folder)
             if rel in (".", ""):
                 continue          # файлы верхнего уровня копирует шаг «Файлы»
             out_dir = os.path.join(target, rel)
-            os.makedirs(out_dir, exist_ok=True)
+            os.makedirs(long_path(out_dir), exist_ok=True)
             for fname in filenames:
                 s_file = os.path.join(dirpath, fname)
                 t_file = os.path.join(out_dir, fname)
                 if action == 'move':
-                    shutil.move(s_file, t_file)
+                    shutil.move(long_path(s_file), long_path(t_file))
                 elif upd_date:
-                    shutil.copy(s_file, t_file)     # метаданные не нужны
+                    shutil.copy(long_path(s_file), long_path(t_file))     # метаданные не нужны
                 else:
-                    shutil.copy2(s_file, t_file)
+                    shutil.copy2(long_path(s_file), long_path(t_file))
                 if upd_date:
                     try: set_file_times_now(t_file)
                     except Exception: pass
@@ -5966,7 +6308,8 @@ class App:
     def _tree_files(folder):
         """Относительные пути всех файлов папки (для повторной простановки дат)."""
         rels = []
-        for dirpath, _dirnames, filenames in os.walk(folder):
+        for dirpath, _dirnames, filenames in os.walk(long_path(folder)):
+            dirpath = strip_long_path(dirpath)
             for fname in filenames:
                 rels.append(os.path.relpath(os.path.join(dirpath, fname), folder))
         return rels
@@ -5981,7 +6324,7 @@ class App:
         """
         for rel in rel_files:
             path = os.path.join(folder, rel)
-            if os.path.isfile(path):
+            if safe_isfile(path):
                 try: set_file_times_now(path)
                 except Exception: pass
 
@@ -5993,8 +6336,8 @@ class App:
         целевую папку, и пустые папки на старом месте оставаться не должны.
         Каталоги, в которых остались файлы, не трогаются.
         """
-        for dirpath, _dirnames, _files in os.walk(folder, topdown=False):
-            try: os.rmdir(dirpath)
+        for dirpath, _dirnames, _files in os.walk(long_path(folder), topdown=False):
+            try: os.rmdir(long_path(dirpath))
             except OSError: pass
 
     @staticmethod
@@ -6026,8 +6369,8 @@ class App:
         ext_l = (ext or '').lower()
 
         def plain():
-            if action == 'move': shutil.move(src_file, target_file)
-            else: shutil.copy(src_file, target_file)
+            if action == 'move': shutil.move(long_path(src_file), long_path(target_file))
+            else: shutil.copy(long_path(src_file), long_path(target_file))
 
         if not resize:
             plain()
@@ -6040,7 +6383,7 @@ class App:
             res = resize_image_file(src_file, target_file, resize_w, resize_h, resize_dpi)
             if res.get('ok'):
                 if action == 'move':
-                    try: os.remove(src_file)
+                    try: os.remove(long_path(src_file))
                     except OSError: pass
                 if inc:
                     inc('resize_png' if res.get('kind') == 'png' else 'resize_jpg')
@@ -6125,7 +6468,7 @@ class App:
                     q.put(("edit", f"[!] Удаление файла отменено (нет send2trash): {fname}"))
                     note(fname, "", None, "удаление в Корзину недоступно (нет send2trash)")
                     return
-                send2trash(src_file)
+                safe_send2trash(src_file)
                 inc('deleted')
                 if lock:
                     with lock: journal['deleted'].append({'path': src_file})
@@ -6161,12 +6504,12 @@ class App:
                     var_dir = os.path.join(dst, rel_folder if rel_folder not in ("", ".") else "")
                 else:
                     var_dir = dst
-                os.makedirs(var_dir, exist_ok=True)
+                os.makedirs(long_path(var_dir), exist_ok=True)
                 made = 0
                 for sfx in variant_suffixes:
                     vname = variant_name(variant_prefix, new_base, sfx, ext)
                     vpath = os.path.join(var_dir, vname)
-                    if os.path.exists(vpath):
+                    if safe_exists(vpath):
                         inc('skipped_exists')
                         q.put(("edit", f"[~] Пропущен дубликат: {vname} — уже существует"))
                         continue
@@ -6190,7 +6533,7 @@ class App:
                         inc('errors')
                         q.put(("edit", f"[!] Исходный файл не удалён (нет send2trash): {fname}"))
                     elif made:
-                        send2trash(src_file)
+                        safe_send2trash(src_file)
                         inc('variant_source_deleted')
                         if lock:
                             with lock: journal['deleted'].append({'path': src_file})
@@ -6236,7 +6579,7 @@ class App:
                 # При нормализации / обнулении имени занятое имя — всегда пропуск
                 # (не перезаписываем чужой файл), даже если галочка «Пропускать
                 # существующие» снята. При обнулении это ещё и «конфликт имён».
-                if os.path.exists(target_file) and (skip or normalize or zero_name):
+                if safe_exists(target_file) and (skip or normalize or zero_name):
                     if zero_name:
                         inc('zero_conflict')
                         q.put(("edit", f"[~] Пропущен файл: {fname} — «{new_name}» "
@@ -6279,8 +6622,8 @@ class App:
                     target_file = os.path.join(dst, rel_folder if rel_folder not in ("", ".") else "", new_name)
                 else:
                     target_file = os.path.join(dst, new_name)
-                os.makedirs(os.path.dirname(target_file), exist_ok=True)
-                if os.path.exists(target_file) and (skip or normalize or zero_name):
+                os.makedirs(long_path(os.path.dirname(target_file)), exist_ok=True)
+                if safe_exists(target_file) and (skip or normalize or zero_name):
                     if zero_name:
                         inc('zero_conflict')
                         q.put(("edit", f"[~] Пропущен файл: {fname} — «{target_file}» "
@@ -6310,9 +6653,16 @@ class App:
                      label=('обнулить' if zero_name else None))
                 q.put(("edit", f"[+] Файл: {fname} → {target_file}{self._resize_note(res)}"))
         except Exception as e:
-            inc('errors')
-            q.put(("edit", f"[!] ОШИБКА файла {fname}: {e}"))
-            note(fname, "", None, str(e))
+            if is_long_path_error(e):
+                # Длинный путь (WinError -2147024809) — отдельная группа отчёта
+                # «Длинные пути», не «Ошибки»: файл не потерян, до него не достучаться.
+                inc('long_path')
+                q.put(("edit", f"[!] Путь слишком длинный — файл пропущен: {fname}"))
+                note(fname, "", None, LONG_PATH_ERROR_TEXT)
+            else:
+                inc('errors')
+                q.put(("edit", f"[!] ОШИБКА файла {fname}: {e}"))
+                note(fname, "", None, str(e))
 
     # ---------- Откат ----------
     def undo_last_operation(self):
@@ -6355,16 +6705,16 @@ class App:
         for item in j.get('files', []):
             src = item.get('from'); dst = item.get('to')
             try:
-                if os.path.exists(dst) and not os.path.exists(src):
-                    os.makedirs(os.path.dirname(src), exist_ok=True)
-                    shutil.move(dst, src); ok += 1
+                if safe_exists(dst) and not safe_exists(src):
+                    os.makedirs(long_path(os.path.dirname(src)), exist_ok=True)
+                    shutil.move(long_path(dst), long_path(src)); ok += 1
                     q.put(("edit", f"[↶] Возвращён файл: {dst} → {src}"))
-                elif os.path.exists(dst) and os.path.exists(src):
+                elif safe_exists(dst) and safe_exists(src):
                     if not HAS_SEND2TRASH:
                         err += 1
                         q.put(("edit", f"[!] Копия не удалена (нет send2trash): {dst}"))
                         continue
-                    send2trash(dst)
+                    safe_send2trash(dst)
                     ok += 1
                     q.put(("edit", f"[↶] Удалена копия файла: {dst}"))
                 else:
@@ -6376,16 +6726,16 @@ class App:
         for item in j.get('folders', []):
             src = item.get('from'); dst = item.get('to')
             try:
-                if os.path.exists(dst) and not os.path.exists(src):
-                    os.makedirs(os.path.dirname(src), exist_ok=True)
-                    shutil.move(dst, src); ok += 1
+                if safe_exists(dst) and not safe_exists(src):
+                    os.makedirs(long_path(os.path.dirname(src)), exist_ok=True)
+                    shutil.move(long_path(dst), long_path(src)); ok += 1
                     q.put(("edit", f"[↶] Возвращена папка: {dst} → {src}"))
-                elif os.path.exists(dst) and os.path.exists(src):
+                elif safe_exists(dst) and safe_exists(src):
                     if not HAS_SEND2TRASH:
                         err += 1
                         q.put(("edit", f"[!] Копия не удалена (нет send2trash): {dst}"))
                         continue
-                    send2trash(dst)
+                    safe_send2trash(dst)
                     ok += 1
                     q.put(("edit", f"[↶] Удалена копия папки: {dst}"))
                 else:
