@@ -894,16 +894,25 @@ def variant_name(prefix, stem, suffix, ext):
 # становится «сырым» путём Win32, и ограничение в 260 символов снимается.
 # Короткие пути возвращаются как есть — остальные режимы не меняются.
 LONG_PATH_LIMIT = 260
+# Префикс \\?\ ставим уже с 248 символов: MAX_PATH = 260, но Windows
+# резервирует 12 символов под 8.3-имя, поэтому пути в «серой зоне» 248…260
+# ломаются (создание папки, Корзина) с WinError -2147024809 даже тогда,
+# когда путь формально «не длиннее 260». Раньше граница была ровно 260 —
+# из-за этого длинные пути и падали в реальной среде.
+LONG_PATH_PREFIX_FROM = LONG_PATH_LIMIT - 12          # 248
 LONG_PATH_ERROR_TEXT = ("Путь слишком длинный (WinError -2147024809). "
                         "Сократите путь или включите поддержку длинных путей в Windows")
 
 
 def long_path(path):
-    """Вернуть путь с префиксом \\\\?\\, если он длиннее 260 символов.
+    """Вернуть путь с префиксом \\\\?\\, если он длиннее 248 символов.
 
     C:\\...                → \\\\?\\C:\\...
     \\\\server\\share\\...    → \\\\?\\UNC\\server\\share\\...
     Короткий путь и путь, уже начинающийся с \\\\?\\, возвращаются как есть.
+    Порог 248 (а не 260): MAX_PATH=260 включает завершающий ноль и 12
+    символов резерва под 8.3-имя, поэтому пути 248…260 без префикса тоже
+    не работают.
     """
     if not path:
         return path
@@ -914,7 +923,7 @@ def long_path(path):
         abs_p = os.path.abspath(p)
     except (OSError, ValueError):
         return p
-    if len(abs_p) <= LONG_PATH_LIMIT:
+    if len(abs_p) < LONG_PATH_PREFIX_FROM:
         return p
     if abs_p.startswith("\\\\"):
         return "\\\\?\\UNC\\" + abs_p[2:]
@@ -932,9 +941,16 @@ def strip_long_path(path):
 
 
 def long_path_flag(path):
-    """True, если путь длиннее 260 символов (Windows может его не открыть)."""
+    """True, если путь уже «длинный» — Windows может его не открыть.
+
+    Граница та же, что у long_path(): LONG_PATH_PREFIX_FROM (248 = MAX_PATH
+    минус 12 символов резерва под 8.3-имя). Раньше здесь стояло 260, и для
+    путей 248…260 флаг был False — safe_send2trash() из-за этого сразу
+    поднимал ошибку -2147024809, не пробуя запасные пути, и исходный файл
+    не удалялся.
+    """
     try:
-        return len(os.path.abspath(str(path or ""))) > LONG_PATH_LIMIT
+        return len(os.path.abspath(str(path or ""))) >= LONG_PATH_PREFIX_FROM
     except (OSError, ValueError):
         return False
 
@@ -975,15 +991,31 @@ def safe_isdir(path):
 
 
 def short_path_83(path):
-    """Короткое (8.3) имя пути через GetShortPathNameW. None, если не вышло."""
+    """Короткое (8.3) имя пути через GetShortPathNameW. None, если не вышло.
+
+    Пробуем два вида пути: с префиксом \\\\?\\ (long_path) и «сырой». На
+    машинах без LongPathsEnabled «сырой» длинный путь GetShortPathNameW не
+    отдаёт, а префиксный — отдаёт; раньше пробовался только сырой, поэтому
+    запасной путь с 8.3-именем не срабатывал.
+    Возвращается только реально короткое имя: короче исходного пути и
+    не длиннее 259 символов (иначе оболочка его всё равно не примет).
+    """
     try:
         import ctypes
         k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        buf = ctypes.create_unicode_buffer(LONG_PATH_LIMIT * 4)
-        n = k32.GetShortPathNameW(str(path), buf, len(buf))
-        if not n or n >= len(buf):
-            return None
-        return buf.value or None
+        raw = str(path)
+        for cand in (long_path(raw), raw):
+            try:
+                buf = ctypes.create_unicode_buffer(LONG_PATH_LIMIT * 4)
+                n = k32.GetShortPathNameW(cand, buf, len(buf))
+            except Exception:
+                continue
+            if not n or n >= len(buf):
+                continue
+            val = buf.value or ''
+            if val and len(val) < len(raw) and len(val) <= LONG_PATH_LIMIT - 1:
+                return val
+        return None
     except Exception:
         return None
 
@@ -992,50 +1024,65 @@ def safe_send2trash(path):
     """Удалить файл/папку в Корзину Windows с поддержкой длинных путей.
 
     send2trash идёт через оболочку Windows (IFileOperation), а она префикс \\?\\
-    снимает — поэтому одного long_path() мало. Порядок:
-      1) обычный send2trash(long_path(path));
-      2) если путь длинный и не вышло — короткое 8.3-имя (GetShortPathNameW);
-      3) иначе объект переносится во временную папку с коротким путём и
-         удаляется в Корзину уже оттуда (данные не теряются).
-    Возвращает True. Если не сработало ничего — поднимает исходную ошибку.
+    снимает (pywin32-бэкенд: path[4:]) — поэтому одного long_path() мало.
+    Порядок попыток:
+      1) обычный send2trash(long_path(path)) — работает, если в системе
+         включены длинные пути (LongPathsEnabled=1) или путь короткий;
+      2) короткое 8.3-имя (GetShortPathNameW), если на томе есть короткие имена;
+      3) объект переносится во временную папку с коротким путём и удаляется
+         в Корзину уже оттуда (данные не теряются, «Восстановить» работает).
+    После каждой попытки проверяем, что объекта больше нет: бывает, что вызов
+    «прошёл», а файл остался (оболочка молча отказала) — тогда идём к
+    следующей попытке. Раньше при пути, который по старой границе 260 считался
+    коротким, функция сразу поднимала ошибку и файл не удалялся.
+    Возвращает True. Если не сработало ничего — поднимает первую ошибку.
     """
+    raw = str(path)
+    first_err = None
+    # 1) обычный send2trash (путь — с префиксом длинного пути)
     try:
-        send2trash(long_path(path))
-        return True
-    except Exception as first_err:
-        if not long_path_flag(path):
-            raise
-        short = short_path_83(path)
-        if short and len(short) < len(str(path)):
-            try:
-                send2trash(short)
+        send2trash(long_path(raw))
+        if not safe_exists(raw):
+            return True
+        first_err = OSError(LONG_PATH_ERROR_TEXT)
+    except Exception as e:
+        first_err = e
+    # 2) короткое 8.3-имя (если том отдаёт короткие имена)
+    short = short_path_83(raw)
+    if short:
+        try:
+            send2trash(short)
+            if not safe_exists(raw):
                 return True
-            except Exception:
-                pass
-        tmp_root = os.path.join(
-            os.environ.get('TEMP') or os.environ.get('TMP') or os.getcwd(),
-            'artflow_trash')
-        try:
-            os.makedirs(tmp_root, exist_ok=True)
-        except OSError:
-            raise first_err
-        clean = str(path).rstrip('\\/')
-        base, ext = os.path.splitext(os.path.basename(clean))
-        tmp_dst = os.path.join(
-            tmp_root, f"af_{int(time.time() * 1000)}_{os.getpid()}{ext}")
-        try:
-            shutil.move(long_path(path), tmp_dst)
         except Exception:
-            raise first_err
-        try:
-            send2trash(tmp_dst)
+            pass
+    # 3) перенос во временную папку с коротким путём и удаление оттуда
+    tmp_root = os.path.join(
+        os.environ.get('TEMP') or os.environ.get('TMP') or os.getcwd(),
+        'artflow_trash')
+    if len(tmp_root) >= LONG_PATH_PREFIX_FROM:       # сам TEMP может быть длинным
+        tmp_root = short_path_83(tmp_root) or tmp_root
+    try:
+        os.makedirs(long_path(tmp_root), exist_ok=True)
+    except OSError:
+        raise first_err
+    clean = raw.rstrip('\\/')
+    base, ext = os.path.splitext(os.path.basename(clean))
+    tmp_dst = os.path.join(
+        tmp_root, f"af_{int(time.time() * 1000)}_{os.getpid()}{ext}")
+    try:
+        shutil.move(long_path(raw), long_path(tmp_dst))
+    except Exception:
+        raise first_err
+    try:
+        send2trash(tmp_dst)
+    except Exception:
+        try:                                    # вернуть на место — не теряем файл
+            shutil.move(long_path(tmp_dst), long_path(raw))
         except Exception:
-            try:                                    # вернуть на место — не теряем файл
-                shutil.move(tmp_dst, long_path(path))
-            except Exception:
-                pass
-            raise first_err
-        return True
+            pass
+        raise first_err
+    return True
 
 
 # ---------- СТРУКТУРА ОТЧЁТА РЕДАКТОРА (группы, CSV, «Дальнейшее действие») ----------
@@ -3448,6 +3495,19 @@ class App:
         self.tooltips_enabled = self.general_settings.get('show_tooltips', True)
         self.build_ui()
 
+        # Адаптивная вёрстка блока «Дублировать файл…» и переносы подсказок.
+        # Сразу после сборки окна ширина ещё нулевая (окно не показано), поэтому
+        # пересобираем раскладку после update_idletasks() и ещё раз, когда окно
+        # реально показано (иначе при старте оставалась «широкая» раскладка, а
+        # подсказки — с нулевым wraplength; в реальном окне это выглядело как
+        # «адаптивность не сработала»).
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        self._reflow_variant_block()
+        self.root.after(80, self._reflow_variant_block)
+
         self._report_libraries_at_startup()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -3822,17 +3882,53 @@ class App:
                                                padx=(4, 0), pady=(2, 0))
                 self.chk_variant_delete_src.grid(row=2, column=0, columnspan=2,
                                                  sticky="w", pady=(2, 0))
-        # Текст галочки и подсказка — с переносом по ширине (иначе уезжают за край)
-        try:
-            ind = self.lbl_variant_indent.winfo_reqwidth()
-        except Exception:
-            ind = 0
-        avail = max(180, int(width) + ind - 16)
-        try:
-            self.chk_file_duplicate_variants.config(wraplength=max(120, avail - 26))
-            self.lbl_variant_hint.config(wraplength=max(120, avail - 4))
-        except Exception:
-            pass
+        # Текст галочки, подсказка и прочие длинные пояснения — с переносом по
+        # ФАКТИЧЕСКОЙ ширине строки. Раньше к ширине блока прибавлялся отступ-
+        # «распорка» (width=15), из-за чего wraplength выходил больше доступного
+        # места: текст не переносился, а обрезался справа (и не только у этого
+        # блока — пояснения ниже тоже уезжали за край).
+        self._apply_wraplengths()
+
+    def _wrapped_hints(self):
+        """Виджеты-пояснения блока редактора, которым нужен перенос по ширине."""
+        out = []
+        for name in ('chk_file_duplicate_variants', 'lbl_variant_hint',
+                     'lbl_group_explain', 'lbl_duplicates_hint', 'lbl_zero_hint',
+                     'lbl_file_example', 'lbl_file_explain', 'lbl_resize_hint'):
+            w = getattr(self, name, None)
+            if w is not None:
+                out.append(w)
+        return out
+
+    def _apply_wraplengths(self):
+        """Перенос строк у пояснений: wraplength = реально доступная ширина.
+
+        Доступное место считается по родительской строке: ширина строки минус
+        отступ слева до самого виджета (winfo_x) минус небольшой зазор. Так
+        текст переносится, а не обрезается при сужении окна или перетаскивании
+        разделителя панелей. Если места в строке совсем мало (< 200 px — окно
+        ещё не показано или в строке перед подсказкой стоит длинная галочка),
+        перенос не ставим: впритык текст выглядел бы хуже, чем одна строка.
+        """
+        for w in self._wrapped_hints():
+            try:
+                parent = w.nametowidget(w.winfo_parent())
+                avail = parent.winfo_width() - w.winfo_x() - 8
+            except Exception:
+                continue
+            if avail < 200:
+                # Места в строке мало (впереди длинная галочка) — возвращаем
+                # одну строку, как было раньше: впритык текст хуже читается.
+                try:
+                    if int(str(w.cget('wraplength')) or 0) != 0:
+                        w.configure(wraplength=0)
+                except Exception:
+                    pass
+                continue
+            try:
+                w.configure(wraplength=avail)
+            except Exception:
+                pass
 
     def _build_editor_block(self, parent):
         box = tk.LabelFrame(parent, text=" Редактор ",
@@ -5459,8 +5555,10 @@ class App:
 
     def _file_matches_filters(self, filepath, filters):
         if not filters: return True
-        try: st = os.stat(filepath)
-        except OSError: return False
+        # long_path: длинные пути (>248 символов) без префикса \\?\ os.stat не
+        # открывает, фильтр молча отбрасывал файл и операция ничего не делала.
+        try: st = os.stat(long_path(filepath))
+        except (OSError, ValueError): return False
         if 'exts' in filters:
             if os.path.splitext(filepath)[1].lower() not in filters['exts']: return False
         if 'mask' in filters:
