@@ -440,9 +440,16 @@ APP_FEATURES = [
     "• Сканирование папок по маскам и фильтрам",
     "• Сравнение шаблонов (есть _pr, нет _01)",
     "• Копирование, перемещение, удаление в корзину",
-    "• Переименование с заменой подстрок",
+    "• Переименование с заменой подстрок, префикс/суффикс",
     "• Работа с папками и файлами внутри — отдельно или вместе",
     "• Фильтр по списку артикулов (txt/csv/xlsx/docx)",
+    "• Обнуление имён до артикула (карта конфликтов)",
+    "• Дубликаты файлов с суффиксами/префиксами",
+    "• Конвертация форматов: jpg / png / webp / bmp / tiff",
+    "• Подготовка изображений: папки артикулов, ресайз, _pr",
+    "• Дубликаты артикулов в _duplicates/, папки по артикулам",
+    "• Отчёт по группам, CSV, окно «Результаты операции»",
+    "• Длинные пути Windows (WinError -2147024809) и адаптивность",
     "• Многопоточная обработка файлов",
     "• Откат последней операции",
 ]
@@ -669,6 +676,23 @@ def matches_number_mask(stem, article, want):
 ARTICLE_SPLIT_RE = re.compile(r'[_\s]')
 RESIZE_EXTS = {'.png', '.jpg', '.jpeg'}   # эти форматы изменяем (PNG/JPG)
 PSD_EXTS = {'.psd'}                       # PSD не трогаем — копируем как есть
+
+# ---------- КОНВЕРТАЦИЯ ФОРМАТОВ (опция «Конвертировать формат») ----------
+# Изображение пересохраняется в выбранный формат (Pillow). PSD не
+# конвертируется — пропускается с пометкой. Если файл уже в целевом
+# формате, он не конвертируется (копируется как обычно).
+CONVERT_FORMATS = ('jpg', 'png', 'webp', 'bmp', 'tiff')
+CONVERT_TARGET_EXTS = {'jpg': '.jpg', 'png': '.png', 'webp': '.webp',
+                       'bmp': '.bmp', 'tiff': '.tiff'}
+# расширения-синонимы: файл с таким расширением уже считается целевым форматом
+CONVERT_SAME_EXTS = {'jpg': ('.jpg', '.jpeg', '.jpe', '.jfif'),
+                     'png': ('.png',),
+                     'webp': ('.webp',),
+                     'bmp': ('.bmp',),
+                     'tiff': ('.tiff', '.tif')}
+# что вообще умеем открывать через Pillow (прочие файлы копируются как есть)
+CONVERT_SOURCE_EXTS = {'.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp',
+                       '.bmp', '.gif', '.tif', '.tiff'}
 
 
 def article_folder_name(src_folder, fname, rel_folder=""):
@@ -1494,6 +1518,151 @@ def resize_image_file(src_path, dst_path, width=0, height=0, dpi=72):
         return {'ok': False, 'error': f"{type(e).__name__}: {e}"}
 
 
+def normalize_convert_format(value):
+    """'JPG' / '.jpeg' / 'tiff' → 'jpg' | 'png' | 'webp' | 'bmp' | 'tiff'."""
+    v = str(value or '').strip().lower().lstrip('.')
+    if v in ('jpeg', 'jpe', 'jfif'):
+        v = 'jpg'
+    if v in ('tif',):
+        v = 'tiff'
+    return v if v in CONVERT_FORMATS else 'jpg'
+
+
+def convert_target_ext(fmt):
+    """Расширение файла для формата: 'png' → '.png', 'tiff' → '.tiff'."""
+    return CONVERT_TARGET_EXTS[normalize_convert_format(fmt)]
+
+
+def convert_quality_value(value, default=100):
+    """Качество JPG/WebP: целое 1…100 (пусто / мусор → default)."""
+    try:
+        q = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(100, q))
+
+
+def flatten_alpha_on_white(im):
+    """Свести картинку к RGB, залив прозрачные места белым (255,255,255).
+
+    Нужно для форматов без альфы (JPG, BMP): иначе прозрачные области
+    становились бы чёрными (Pillow при convert('RGB') альфу отбрасывает).
+    """
+    if im.mode in ('RGBA', 'LA', 'PA') or (im.mode == 'P' and 'transparency' in im.info):
+        rgba = im.convert('RGBA')
+        bg = PILImage.new('RGB', rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return im.convert('RGB')
+
+
+def convert_image_file(src_path, dst_path, fmt='jpg', quality=100,
+                       width=0, height=0, dpi=72):
+    """Сохранить изображение из src_path в dst_path в другом формате (Pillow).
+
+    fmt: 'jpg' | 'png' | 'webp' | 'bmp' | 'tiff'.
+    Если заданы width/height — СНАЧАЛА изменение размера «в памяти» (те же
+    правила, что у resize_image_file: пропорции, вписывание в рамку с полями),
+    ЗАТЕМ сохранение в нужном формате — один проход, без временных файлов.
+
+    Прозрачность:
+      * JPG / BMP — фон заливается белым (255, 255, 255);
+      * PNG / WebP / TIFF — альфа сохраняется, если она была в исходнике.
+
+    Возвращает {'ok': True, 'kind': fmt, 'orig': (w, h), 'size': (w, h),
+                'padded': bool, 'alpha': bool, 'resized': bool}
+    либо {'ok': False, 'error': 'текст'} — тогда частично записанный
+    dst_path удаляется, а исходный файл не тронут.
+    """
+    if not HAS_PIL:
+        return {'ok': False, 'error': 'не установлена библиотека Pillow'}
+    fmt = normalize_convert_format(fmt)
+    qual = convert_quality_value(quality)
+    src_path = long_path(src_path)
+    dst_path = long_path(dst_path)
+    W, H = parse_px(width), parse_px(height)
+    dpi_val = float(parse_px(dpi) or 72)
+    keep_alpha_fmt = fmt in ('png', 'webp', 'tiff')
+    try:
+        with PILImage.open(src_path) as im:
+            im.load()
+            orig_w, orig_h = im.size
+            if orig_w <= 0 or orig_h <= 0:
+                return {'ok': False, 'error': 'нулевой размер изображения'}
+            has_alpha = (im.mode in ('RGBA', 'LA', 'PA')
+                         or 'transparency' in im.info)
+            # --- геометрия (как в resize_image_file) ---
+            padded = False
+            if W > 0 and H > 0:
+                scale = min(W / float(orig_w), H / float(orig_h))
+                new_w = max(1, min(W, int(round(orig_w * scale))))
+                new_h = max(1, min(H, int(round(orig_h * scale))))
+                canvas = (W, H)
+                padded = (canvas[0] != new_w or canvas[1] != new_h)
+            elif W > 0:
+                new_w = W
+                new_h = max(1, int(round(orig_h * (W / float(orig_w)))))
+                canvas = (new_w, new_h)
+            elif H > 0:
+                new_h = H
+                new_w = max(1, int(round(orig_w * (H / float(orig_h)))))
+                canvas = (new_w, new_h)
+            else:
+                new_w, new_h, canvas = orig_w, orig_h, (orig_w, orig_h)
+            resized = (new_w, new_h) != (orig_w, orig_h) or padded
+            if resized:
+                resample = getattr(getattr(PILImage, 'Resampling', PILImage), 'LANCZOS')
+                keep_alpha = bool(keep_alpha_fmt and has_alpha)
+                base = im.convert('RGBA') if keep_alpha else flatten_alpha_on_white(im)
+                fixed = base.resize((new_w, new_h), resample)
+                if padded:
+                    if keep_alpha:
+                        out = PILImage.new('RGBA', canvas, (0, 0, 0, 0))
+                    else:
+                        out = PILImage.new('RGB', canvas, (255, 255, 255))
+                    out.paste(fixed, ((canvas[0] - new_w) // 2,
+                                      (canvas[1] - new_h) // 2))
+                else:
+                    out = fixed
+                alpha_out = keep_alpha
+            else:
+                # размер не меняется — только формат
+                if keep_alpha_fmt:
+                    if has_alpha:
+                        out = im.convert('RGBA')
+                        alpha_out = True
+                    else:
+                        out = im if im.mode in ('RGB', 'L') else im.convert('RGB')
+                        alpha_out = False
+                else:
+                    out = flatten_alpha_on_white(im)      # JPG/BMP — на белом фоне
+                    alpha_out = False
+            # --- сохранение в целевом формате ---
+            if fmt == 'jpg':
+                save_kw = {'format': 'JPEG', 'quality': qual,
+                           'optimize': True, 'dpi': (dpi_val, dpi_val)}
+            elif fmt == 'webp':
+                save_kw = {'format': 'WEBP', 'quality': qual, 'method': 4,
+                           'dpi': (dpi_val, dpi_val)}
+            elif fmt == 'bmp':
+                save_kw = {'format': 'BMP'}               # BMP без dpi/quality
+            elif fmt == 'tiff':
+                save_kw = {'format': 'TIFF', 'dpi': (dpi_val, dpi_val)}
+            else:
+                save_kw = {'format': 'PNG', 'dpi': (dpi_val, dpi_val)}
+            out.save(dst_path, **save_kw)
+            return {'ok': True, 'kind': fmt, 'orig': (orig_w, orig_h),
+                    'size': tuple(out.size), 'padded': padded,
+                    'alpha': alpha_out, 'resized': resized}
+    except Exception as e:
+        try:
+            if safe_exists(dst_path):
+                os.remove(dst_path)
+        except OSError:
+            pass
+        return {'ok': False, 'error': f"{type(e).__name__}: {e}"}
+
+
 # Все поддерживаемые форматы даты.
 # Месяц ВСЕГДА в середине — это важно для однозначности.
 # Время НЕ поддерживается — только дата.
@@ -2097,6 +2266,28 @@ ArtFlow Manager — краткое руководство
     Опции «Обнулить имя» и «Дублировать с суффиксами» —
     взаимоисключающие (активна одна).
 
+  КОНВЕРТИРОВАТЬ ФОРМАТ (галочка в блоке «Работа с файлами внутри»):
+    Изображения пересохраняются в выбранный формат:
+      jpg, png, webp, bmp, tiff   (список «В формат:», по умолчанию jpg)
+    Поле «Качество JPG (1–100)» — сжатие для JPG и WebP (по умолчанию 100).
+    Галочка «Удалить исходный после конвертации» — после успешной
+    конвертации исходный файл уходит в Корзину Windows (send2trash).
+    Файл, который УЖЕ в целевом формате, не конвертируется — он
+    копируется/перемещается как обычно (имя не меняется).
+    PSD НЕ конвертируется — пропускается с пометкой в журнале.
+    Прозрачность: PNG → JPG/BMP — фон заливается белым (255,255,255);
+    для PNG/WebP/TIFF альфа сохраняется, если она была в исходнике.
+    Ресайз + конвертация: сначала изменение размера «в памяти», затем
+    сохранение в нужный формат (один проход, без временных файлов).
+    Работает вместе с раскладкой по папкам артикулов, суффиксами/
+    префиксами имени и структурой подпапок.
+    Взаимоисключающе с «Обнулить имя до артикула» и «Дублировать файл
+    с суффиксами/префиксами» (активна одна из трёх опций); при действии
+    «Удалить» конвертация заблокирована.
+    В отчёте: строка «Конвертировано в <ФОРМАТ>: N, удалено исходных: M».
+    В CSV такие строки имеют действие «конвертировать».
+    Требуется библиотека Pillow (в .exe уже входит).
+
   ВАЖНО: если папка выбрана на удаление, файлы внутри не
   обрабатываются — они удалятся вместе с папкой.
 
@@ -2175,6 +2366,72 @@ ArtFlow Manager — краткое руководство
   Изменять размер изображений (PNG/JPG) — пропорции
     сохраняются; PSD не изменяется (копируется как есть).
     Требуется библиотека Pillow (необязательная).
+
+═══════════════════════════════════════════════════════════
+
+ОКНО «РЕЗУЛЬТАТЫ ОПЕРАЦИИ. ДАЛЬНЕЙШЕЕ ДЕЙСТВИЕ»
+────────────────────────────────────────────────
+  Открывается автоматически после операции и по кнопке
+  «📋 Результаты» на вкладке «Редактор — отчёт».
+
+  Окно строится по ГРУППАМ отчёта (чего в операции не было —
+  той группы нет):
+    Дубликаты       — артикул, у которого больше одного файла;
+    Файлы _pr       — файлы с суффиксом _pr;
+    Одиночные       — артикул ровно с одним файлом;
+    Обнуление имён  — итог опции «Обнулить имя до артикула»
+                      (текст без файлов);
+    Длинные пути    — файлы на длинных путях (WinError -2147024809);
+    Ошибки          — прочие ошибки.
+
+  Кнопки на каждую группу:
+    «Скопировать в папку…»   — копирует файлы группы в выбранную папку;
+    «Переместить в папку…»   — переносит файлы группы в выбранную папку;
+    «Удалить (в корзину)»    — удаляет файлы группы в Корзину Windows;
+    «Оставить без изменений» — ничего не делать.
+  Действия применяются к ЦЕЛЕВЫМ файлам операции (тем, что лежат
+  в целевой папке). Если имя в выбранной папке уже занято — копия
+  получит имя «файл (2).ext» (без перезаписи).
+  Для групп «Ошибки» и «Длинные пути» кнопок действий НЕТ — в них
+  нет файлов в целевой папке, показывается только текст ошибок.
+  Группа без файлов (итог «Обнуление имён») — тоже без кнопок.
+  Нет групп для действий — окно сообщает «Нет групп для действий».
+
+═══════════════════════════════════════════════════════════
+
+ДЛИННЫЕ ПУТИ (WinError -2147024809)
+───────────────────────────────────
+  Windows по умолчанию не открывает пути длиннее 260 символов:
+  «WinError -2147024809: Параметр задан неверно». В программе
+  это обрабатывается автоматически:
+    • для файловых операций путь получает префикс \\\\?\\ (с 248
+      символов) — ограничение снимается;
+    • удаление в Корзину: send2trash → короткое 8.3-имя →
+      перенос в %TEMP%\artflow_trash и удаление оттуда;
+    • скан обходит деревья глубже 260 символов;
+    • такие файлы попадают в отдельную группу отчёта
+      «Длинные пути» (жёлтая), а НЕ в «Ошибки».
+
+  Что делать, если файл всё же не обработан:
+    1) сократите путь — перенесите корень обработки ближе к корню
+       диска (например, C:\\Work вместо глубокой вложенности);
+    2) включите в Windows поддержку длинных путей
+       (LongPathsEnabled = 1, Policy Editor / реестр);
+    3) проверьте, что путь к целевой папке тоже короткий.
+
+═══════════════════════════════════════════════════════════
+
+АДАПТИВНАЯ ВЁРСТКА
+──────────────────
+  Левая панель редактора лежит в прокручиваемой области, поэтому
+  новые строки настроек не «уезжают» за пределы окна.
+  Блок «Дублировать файл с суффиксами/префиксами» перестраивается
+  под ширину окна: «широкий» → «средний» → «узкий» (поля переносятся
+  на отдельные строки, а не обрезаются справа). Длинные подсказки
+  переносятся по ФАКТИЧЕСКОЙ ширине строки; при перетаскивании
+  разделителя панелей и сужении окна текст остаётся читаемым.
+  Если места в строке совсем мало (< 200 px), перенос снимается —
+  подсказка идёт одной строкой.
 
 ═══════════════════════════════════════════════════════════
 
@@ -2330,7 +2587,7 @@ class AboutDialog(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("О программе")
-        self.geometry("480x480")
+        self.geometry("520x560")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -3471,6 +3728,12 @@ class App:
         self.file_resize_width = tk.StringVar(value="1024")
         self.file_resize_height = tk.StringVar(value="1024")
         self.file_resize_dpi = tk.StringVar(value="72")
+        # Конвертация форматов изображений: jpg / png / webp / bmp / tiff.
+        # PSD не конвертируется (пропускается). По умолчанию ВЫКЛ.
+        self.file_convert_format = tk.BooleanVar(value=False)
+        self.file_convert_target = tk.StringVar(value="jpg")
+        self.file_convert_quality = tk.StringVar(value="100")
+        self.file_convert_delete_src = tk.BooleanVar(value=False)
         self.file_filter_mode = tk.StringVar(value="all")
 
         self.editor_filter_exts = tk.StringVar(value="")
@@ -3590,6 +3853,11 @@ class App:
             self.file_resize_width.set(str(es.get('file_resize_width', '1024')))
             self.file_resize_height.set(str(es.get('file_resize_height', '1024')))
             self.file_resize_dpi.set(str(es.get('file_resize_dpi', '72')))
+            self.file_convert_format.set(es.get('file_convert_format', False))
+            self.file_convert_target.set(
+                normalize_convert_format(es.get('file_convert_target', 'jpg')))
+            self.file_convert_quality.set(str(es.get('file_convert_quality', '100')))
+            self.file_convert_delete_src.set(es.get('file_convert_delete_src', False))
             self.file_filter_mode.set(es.get('file_filter_mode', 'all'))
             self.editor_where.set(es.get('where', 'other'))
             self.editor_dest_path.set(es.get('dest_path', ''))
@@ -3636,6 +3904,10 @@ class App:
                 'file_resize_width': self.file_resize_width.get(),
                 'file_resize_height': self.file_resize_height.get(),
                 'file_resize_dpi': self.file_resize_dpi.get(),
+                'file_convert_format': self.file_convert_format.get(),
+                'file_convert_target': self.file_convert_target.get(),
+                'file_convert_quality': self.file_convert_quality.get(),
+                'file_convert_delete_src': self.file_convert_delete_src.get(),
                 'file_filter_mode': self.file_filter_mode.get(),
                 'where': self.editor_where.get(), 'dest_path': self.editor_dest_path.get(),
                 'skip_existing': self.editor_skip_existing.get(),
@@ -3894,7 +4166,8 @@ class App:
         out = []
         for name in ('chk_file_duplicate_variants', 'lbl_variant_hint',
                      'lbl_group_explain', 'lbl_duplicates_hint', 'lbl_zero_hint',
-                     'lbl_file_example', 'lbl_file_explain', 'lbl_resize_hint'):
+                     'lbl_file_example', 'lbl_file_explain', 'lbl_resize_hint',
+                     'chk_convert_format', 'lbl_convert_hint'):
             w = getattr(self, name, None)
             if w is not None:
                 out.append(w)
@@ -4294,6 +4567,51 @@ class App:
         self.entry_resize_dpi.pack(side=tk.LEFT, padx=4)
         self._bind_entry(self.entry_resize_dpi)
         self._tt(self.entry_resize_dpi, "Плотность (DPI), записывается в файл. По умолчанию 72.")
+
+        # --- Конвертация форматов изображений (jpg / png / webp / bmp / tiff) ---
+        row_cv1 = tk.Frame(box_ff); row_cv1.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(row_cv1, text="", width=15).pack(side=tk.LEFT)
+        self.chk_convert_format = tk.Checkbutton(row_cv1,
+            text="Конвертировать формат",
+            variable=self.file_convert_format, command=self.update_editor_state)
+        self.chk_convert_format.pack(side=tk.LEFT)
+        self._tt(self.chk_convert_format,
+                 "Пересохранить изображения в выбранный формат:\n"
+                 "   jpg / png / webp / bmp / tiff\n"
+                 "PSD не конвертируется — пропускается.\n"
+                 "PNG → JPG/BMP: прозрачность заливается белым.\n"
+                 "Файл, уже в целевом формате, не конвертируется.\n"
+                 "Взаимоисключающе с «Обнулить имя до артикула» и\n"
+                 "«Дублировать файл с суффиксами/префиксами».")
+        self.lbl_convert_hint = tk.Label(row_cv1,
+            text="Конвертирует изображения в выбранный формат. PSD не конвертируется",
+            fg="#888", font=("Segoe UI", 8), anchor=tk.W)
+        self.lbl_convert_hint.pack(side=tk.LEFT, padx=(12, 0))
+        row_cv2 = tk.Frame(box_ff); row_cv2.pack(fill=tk.X, pady=(2, 0))
+        tk.Label(row_cv2, text="", width=15).pack(side=tk.LEFT)
+        tk.Label(row_cv2, text="В формат:").pack(side=tk.LEFT)
+        self.cmb_convert_target = ttk.Combobox(row_cv2, state="readonly",
+            textvariable=self.file_convert_target, width=7,
+            values=list(CONVERT_FORMATS))
+        self.cmb_convert_target.pack(side=tk.LEFT, padx=(4, 10))
+        self._tt(self.cmb_convert_target,
+                 "Целевой формат: jpg, png, webp, bmp, tiff.\n"
+                 "Файл, который уже в этом формате, не конвертируется.")
+        tk.Label(row_cv2, text="Качество JPG (1–100):").pack(side=tk.LEFT)
+        self.entry_convert_quality = tk.Entry(row_cv2,
+            textvariable=self.file_convert_quality, width=5)
+        self.entry_convert_quality.pack(side=tk.LEFT, padx=(4, 10))
+        self._bind_entry(self.entry_convert_quality)
+        self._tt(self.entry_convert_quality,
+                 "Качество сжатия для JPG и WebP: 1–100.\nПо умолчанию 100 (максимум).")
+        self.chk_convert_delete_src = tk.Checkbutton(row_cv2,
+            text="Удалить исходный после конвертации",
+            variable=self.file_convert_delete_src, command=self.update_editor_state)
+        self.chk_convert_delete_src.pack(side=tk.LEFT)
+        self._tt(self.chk_convert_delete_src,
+                 "После успешной конвертации исходный файл\n"
+                 "удаляется в Корзину Windows (send2trash).\n"
+                 "Если файл уже в целевом формате — не удаляется.")
 
         box_where = tk.LabelFrame(box, text=" Куда ", font=("Segoe UI", 9, "bold"),
                                   fg="#333", padx=8, pady=4)
@@ -4903,8 +5221,17 @@ class App:
         new_base = self._apply_rename_all(base, ren_from, ren_to, add_pos)
         if pfx or sfx:
             new_base = f"{pfx}{new_base}{sfx}"
-        dst_full = new_base + ext
-        changed = (new_base != base)
+        # Конвертация формата: расширение в примере — целевое.
+        out_ext = ext
+        converted = False
+        if (self.file_convert_format.get() and ext.lower() not in PSD_EXTS
+                and ext.lower() in CONVERT_SOURCE_EXTS):
+            cv_fmt = normalize_convert_format(self.file_convert_target.get())
+            if ext.lower() not in CONVERT_SAME_EXTS.get(cv_fmt, ()):
+                out_ext = convert_target_ext(cv_fmt)
+                converted = True
+        dst_full = new_base + out_ext
+        changed = (new_base != base) or (out_ext != ext)
         if where == "other" and changed:
             dest_dir = self.editor_dest_path.get().strip()
             short = dest_dir.rstrip("\\/").replace("/", "\\").split("\\")[-1] if dest_dir else "dest"
@@ -4914,7 +5241,7 @@ class App:
                 example = f"Пример: {src_full} → ...\\{short}\\{dst_full}"
         else:
             example = f"Пример: {src_full} → {dst_full}"
-        if not ren_from and not ren_to and not pfx and not sfx:
+        if not ren_from and not ren_to and not pfx and not sfx and not converted:
             example += "   (имя файла не изменится)"
         self.lbl_file_example.config(text=example)
         if action == "copy" and where == "same": act = "Создастся копия файла. Оригинал останется."
@@ -4923,7 +5250,7 @@ class App:
         elif action == "move" and where == "other": act = "Файл переедет в целевую папку. Оригинал исчезнет."
         else: act = ""
         if not ren_from and not ren_to:
-            name = "Имя файла не изменится." if not (pfx or sfx) else ""
+            name = ("Имя файла не изменится." if not (pfx or sfx or converted) else "")
             if upd_date:
                 act = "Дата файла будет обновлена."
         elif ren_from and not ren_to:
@@ -4933,6 +5260,10 @@ class App:
             name = f"«{ren_to}» добавится {pos} имени."
         else:
             name = f"Все «{ren_from}» заменятся на «{ren_to}»."
+        if converted:
+            fmt_name = normalize_convert_format(self.file_convert_target.get()).upper()
+            cv_text = f"Формат изменится на {fmt_name}."
+            name = (name + " " + cv_text).strip() if name else cv_text
         if not changed and ren_from:
             name = f"«{ren_from}» не найдено в имени файла."
         if pfx or sfx:
@@ -4992,11 +5323,29 @@ class App:
         self.chk_file_normalize.config(state=st_edit)
         self.entry_file_normalize_number.config(state=tk.NORMAL if norm_on else tk.DISABLED)
         self.btn_preview_norm.config(state=tk.NORMAL if norm_on else tk.DISABLED)
-        # --- «Обнулить имя до артикула» ↔ «Дублировать с суффиксами» — взаимоисключающие ---
+        # --- «Обнулить имя до артикула» ↔ «Дублировать с суффиксами» ↔
+        #     «Конвертировать формат» — взаимоисключающие (активна одна) ---
+        convert_on = bool(file_ok and self.file_convert_format.get() and not delete_on)
         self.chk_file_zero_name.config(
-            state=(tk.DISABLED if (st_edit == tk.DISABLED or variant_on) else tk.NORMAL))
+            state=(tk.DISABLED if (st_edit == tk.DISABLED or variant_on
+                                   or convert_on) else tk.NORMAL))
         self.chk_file_duplicate_variants.config(
-            state=(tk.DISABLED if (st_edit == tk.DISABLED or zero_on) else tk.NORMAL))
+            state=(tk.DISABLED if (st_edit == tk.DISABLED or zero_on
+                                   or convert_on) else tk.NORMAL))
+        # «Конвертировать формат»: при действии «Удалить» (delete_on/st_edit)
+        # и при включённых «Обнулить имя» / «Дублировать» — серая.
+        self.chk_convert_format.config(
+            state=(tk.DISABLED if (st_edit == tk.DISABLED or zero_on
+                                   or variant_on) else tk.NORMAL))
+        # Поля конвертации активны только при включённой галочке.
+        st_cv = tk.NORMAL if convert_on else tk.DISABLED
+        self.cmb_convert_target.config(state=("readonly" if convert_on else tk.DISABLED))
+        self.entry_convert_quality.config(state=st_cv)
+        self.lbl_convert_hint.config(fg=("#222" if convert_on else "#888"))
+        if not HAS_SEND2TRASH and self.file_convert_delete_src.get():
+            self.file_convert_delete_src.set(False)
+        self.chk_convert_delete_src.config(
+            state=(st_cv if HAS_SEND2TRASH else tk.DISABLED))
         self.lbl_zero_hint.config(fg=("#222" if zero_on else "#888"))
         st_var = tk.NORMAL if variant_on else tk.DISABLED
         for w in (self.entry_variant_suffixes, self.entry_variant_prefix):
@@ -5112,7 +5461,8 @@ class App:
                 if (not self.file_replace_from.get() and not self.file_replace_to.get()
                         and not upd_date and not self.file_normalize.get()
                         and not self.file_zero_name.get()
-                        and not self.file_duplicate_variants.get()):
+                        and not self.file_duplicate_variants.get()
+                        and not self.file_convert_format.get()):
                     block_reason = "Файлы: имя не меняется — копия/перемещение в ту же папку невозможны"
 
         if (block_reason is None and not HAS_SEND2TRASH
@@ -5705,6 +6055,34 @@ class App:
                 "через запятую (например:  _01, _pr).\n\nОперация не выполняется.")
             return
 
+        # «Конвертировать формат»: jpg / png / webp / bmp / tiff (Pillow).
+        # Взаимоисключающе с «Обнулить имя до артикула» и «Дублировать файл
+        # с суффиксами/префиксами»; при действии «Удалить» не применяется.
+        file_convert = (bool(self.file_convert_format.get())
+                        and self.work_files.get() and file_action != 'delete')
+        convert_fmt = None
+        convert_quality = 100
+        convert_delete_src = False
+        if file_convert:
+            if file_zero_name or dup_variants:
+                messagebox.showerror("Ошибка",
+                    "Опция «Конвертировать формат» несовместима с «Обнулить имя\n"
+                    "до артикула» и «Дублировать файл с суффиксами/префиксами» —\n"
+                    "включите только одну из них.")
+                return
+            convert_fmt = normalize_convert_format(self.file_convert_target.get())
+            convert_quality = convert_quality_value(self.file_convert_quality.get(), 100)
+            convert_delete_src = bool(self.file_convert_delete_src.get())
+            if convert_delete_src and not HAS_SEND2TRASH:
+                convert_delete_src = False
+            if not HAS_PIL:
+                messagebox.showwarning("Pillow не установлен",
+                    "Для конвертации форматов нужна библиотека Pillow.\n\n"
+                    "Установка:  pip install Pillow\n\n"
+                    "Конвертация будет ПРОПУЩЕНА — файлы скопируются как есть.")
+                convert_fmt = None
+                convert_delete_src = False
+
         # Подготовка изображений: суффикс/префикс имени, раскладка по артикулам, ресайз.
         # Всё добавляемое: при пустых полях и снятых галочках поведение прежнее.
         file_prefix = self.file_prefix.get() if self.work_files.get() else ""
@@ -5787,7 +6165,8 @@ class App:
             not_empty_ren = True
         if (not_empty_ren and total_changes == 0 and not upd_date
                 and not file_prefix and not file_suffix
-                and not file_zero_name and not dup_variants):
+                and not file_zero_name and not dup_variants
+                and not file_convert):
             if not messagebox.askyesno("Ничего не изменится",
                 "Ни в одном имени не найдено указанных подстрок для замены.\n"
                 "Переименования не будет. Файлы и папки будут скопированы/перемещены\n"
@@ -5860,6 +6239,9 @@ class App:
             'variant_suffixes': variant_suffixes,
             'variant_prefix': variant_prefix,
             'variant_delete_src': variant_delete_src,
+            'convert_fmt': convert_fmt,
+            'convert_quality': convert_quality,
+            'convert_delete_src': convert_delete_src,
             'src_label': ('отмеченное в скане' if self.editor_source.get() == 'scan'
                           else self.editor_manual_path.get()),
         }
@@ -5891,7 +6273,9 @@ class App:
                 'resize_psd': 0, 'resize_failed': 0,
                 'dup_files': 0,
                 'zero_renamed': 0, 'zero_conflict': 0, 'zero_same': 0,
-                'variant_files': 0, 'variant_source_deleted': 0}
+                'variant_files': 0, 'variant_source_deleted': 0,
+                'convert_ok': 0, 'convert_psd': 0, 'convert_failed': 0,
+                'convert_src_deleted': 0}
         q = self.log_queue
 
         # Значения tkinter-переменных уже сняты в start_editor() (главный поток).
@@ -5930,6 +6314,12 @@ class App:
         variant_suffixes = list(params.get('variant_suffixes', []) or [])
         variant_prefix = params.get('variant_prefix', '') or ''
         variant_delete_src = bool(params.get('variant_delete_src', False))
+        # «Конвертировать формат» (None — выключено). Старые params без ключа
+        # работают как раньше: конвертации нет.
+        convert_fmt = (normalize_convert_format(params.get('convert_fmt'))
+                       if params.get('convert_fmt') else None)
+        convert_quality = convert_quality_value(params.get('convert_quality', 100))
+        convert_delete_src = bool(params.get('convert_delete_src', False))
 
         # --- ДУБЛИКАТЫ АРТИКУЛОВ ------------------------------------------------
         # Артикул — то же имя, что и для раскладки по папкам артикулов
@@ -5983,6 +6373,11 @@ class App:
                            + (f"; префикс «{variant_prefix}»" if variant_prefix else "")
                            + ("; исходный файл удаляется в корзину"
                               if variant_delete_src else "; исходный остаётся") + ")"))
+        if work_files and file_action != 'delete' and convert_fmt:
+            q.put(("edit", f"Конвертировать формат: ВКЛ → {convert_fmt.upper()} "
+                           f"(качество {convert_quality}); PSD не конвертируется"
+                           + ("; исходный файл удаляется в корзину"
+                              if convert_delete_src else "; исходный остаётся")))
         if dup_pass:
             q.put(("edit", duplicates_log_line(dup_articles, dup_label)))
         if dup_pass and duplicates_only:
@@ -6081,6 +6476,9 @@ class App:
                                               variant_suffixes=variant_suffixes,
                                               variant_prefix=variant_prefix,
                                               variant_delete_src=variant_delete_src,
+                                              convert_fmt=convert_fmt,
+                                              convert_quality=convert_quality,
+                                              convert_delete_src=convert_delete_src,
                                               entries=entries, entries_lock=entries_lock)
                                     for fn in filtered]
                             for _ in as_completed(futs):
@@ -6107,6 +6505,9 @@ class App:
                                                         variant_suffixes=variant_suffixes,
                                                         variant_prefix=variant_prefix,
                                                         variant_delete_src=variant_delete_src,
+                                                        convert_fmt=convert_fmt,
+                                                        convert_quality=convert_quality,
+                                                        convert_delete_src=convert_delete_src,
                                                         entries=entries, entries_lock=entries_lock)
                                 done += 1
                                 if done % 10 == 0 or done == total_ops:
@@ -6187,6 +6588,15 @@ class App:
                            f"{stat['variant_files']}"
                            + (f", исходных удалено {stat['variant_source_deleted']}"
                               if variant_delete_src else "")))
+        if work_files and file_action != 'delete' and convert_fmt:
+            # Строка отчёта по конвертации форматов (см. HELP_TEXT).
+            q.put(("edit", f"Конвертировано в {convert_fmt.upper()}: {stat['convert_ok']}, "
+                           f"удалено исходных: {stat['convert_src_deleted']}"))
+            if stat['convert_psd'] > 0:
+                q.put(("edit", f"  • PSD не конвертируется (пропущено): {stat['convert_psd']}"))
+            if stat['convert_failed'] > 0:
+                q.put(("edit", f"  • не удалось конвертировать "
+                               f"(скопированы как есть): {stat['convert_failed']}"))
         q.put(("edit", "=" * 55))
 
         # --- СТРУКТУРА ОТЧЁТА (группы по факту операции) --------------------
@@ -6451,9 +6861,21 @@ class App:
         tail = ", с полями" if res.get('padded') else ""
         return f"  ·  {kind} {ow}×{oh} → {nw}×{nh}{tail}"
 
+    @staticmethod
+    def _convert_note(res, fmt):
+        """Хвост строки лога про конвертацию формата ('' — конвертации не было)."""
+        if not res or not res.get('ok'):
+            return ""
+        name = (fmt or res.get('kind') or '').upper()
+        ow, oh = res.get('orig', (0, 0))
+        nw, nh = res.get('size', (0, 0))
+        if (nw, nh) != (ow, oh):
+            return f"  ·  {name} {ow}×{oh} → {nw}×{nh}"
+        return f"  ·  {name}"
+
     def _write_target_file(self, src_file, target_file, fname, ext, action,
                            resize=False, resize_w=0, resize_h=0, resize_dpi=72,
-                           inc=None, q=None):
+                           inc=None, q=None, convert_fmt=None, convert_quality=100):
         """Положить файл в target_file: обычное копирование/перенос или ресайз.
 
         При resize=True:
@@ -6462,13 +6884,37 @@ class App:
           * .psd — НЕ изменяется, копируется как есть (учитывается в статистике);
           * прочие расширения — как есть;
           * ошибка Pillow — предупреждение с именем файла, файл копируется как есть.
-        Возвращает словарь результата ресайза (или None, если ресайза не было).
+        При convert_fmt: файл пересохраняется в этот формат (convert_image_file);
+        если одновременно resize=True — размер меняется «в памяти» ДО конвертации.
+        Возвращает словарь результата ресайза/конвертации (или None, если не было).
         """
         ext_l = (ext or '').lower()
 
         def plain():
             if action == 'move': shutil.move(long_path(src_file), long_path(target_file))
             else: shutil.copy(long_path(src_file), long_path(target_file))
+
+        # --- Конвертация формата (Pillow) ---
+        if convert_fmt:
+            res = convert_image_file(
+                src_file, target_file, convert_fmt, convert_quality,
+                resize_w if resize else 0, resize_h if resize else 0, resize_dpi)
+            if res.get('ok'):
+                if action == 'move':
+                    try: os.remove(long_path(src_file))
+                    except OSError: pass
+                if inc:
+                    inc('convert_ok')
+                    if resize and res.get('padded'): inc('resize_padded')
+                return res
+            # Ошибка Pillow — предупреждение, файл не теряем: копируем как есть.
+            if inc: inc('convert_failed')
+            if q:
+                q.put(("edit", f"[!] Не удалось конвертировать {fname} в "
+                               f"{normalize_convert_format(convert_fmt).upper()}: "
+                               f"{res.get('error')} — файл скопирован как есть"))
+            plain()
+            return res
 
         if not resize:
             plain()
@@ -6507,6 +6953,8 @@ class App:
                            to_duplicates=False, zero_name=False,
                            dup_variants=False, variant_suffixes=None,
                            variant_prefix="", variant_delete_src=False,
+                           convert_fmt=None, convert_quality=100,
+                           convert_delete_src=False,
                            entries=None, entries_lock=None):
         q = self.log_queue
         src_file = os.path.join(src_folder, fname)
@@ -6541,6 +6989,25 @@ class App:
             new_base = article
             new_name = zero_name_target(fname, article)
 
+        # --- Конвертация формата (опция «Конвертировать формат») ---
+        # Решаем ДО записи: меняется ли расширение и конвертируем ли файл.
+        #   PSD                — не конвертируется (пропуск с пометкой);
+        #   уже целевой формат — не конвертируется (копируется как обычно);
+        #   не изображение     — копируется как есть, имя не меняется.
+        ext_l = ext.lower()
+        convert_fmt_n = normalize_convert_format(convert_fmt) if convert_fmt else None
+        convert_ext = None        # целевое расширение, если файл конвертируется
+        convert_skip = None       # причина пропуска (PSD)
+        if convert_fmt_n:
+            if ext_l in PSD_EXTS:
+                convert_skip = "PSD не конвертируется"
+            elif ext_l in CONVERT_SOURCE_EXTS:
+                if ext_l not in CONVERT_SAME_EXTS.get(convert_fmt_n, ()):
+                    convert_ext = convert_target_ext(convert_fmt_n)
+        if convert_ext:
+            # Имя: <новое имя без расширения><целевое расширение>.
+            new_name = new_base + convert_ext
+
         def inc(key, delta=1):
             if lock:
                 with lock: stat[key] += delta
@@ -6558,6 +7025,30 @@ class App:
                 with entries_lock: entries.append(ent)
             else:
                 entries.append(ent)
+
+        def finish_convert(res):
+            """Хвост лога + «Удалить исходный после конвертации».
+
+            Возвращает строку-хвост для строки журнала: при конвертации —
+            «· JPG 800×600 → 1024×1024» (или «· JPG»), иначе хвост ресайза.
+            Исходник удаляется в Корзину, если галочка включена, конвертация
+            удалась и действие не «Переместить» (там исходник исчезает сам).
+            """
+            if not convert_ext:
+                return self._resize_note(res)
+            if convert_delete_src and action != 'move' and res and res.get('ok'):
+                if not HAS_SEND2TRASH:
+                    inc('errors')
+                    q.put(("edit", f"[!] Исходный файл не удалён (нет send2trash): {fname}"))
+                else:
+                    safe_send2trash(src_file)
+                    inc('convert_src_deleted')
+                    if lock:
+                        with lock: journal['deleted'].append({'path': src_file})
+                    else:
+                        journal['deleted'].append({'path': src_file})
+                    q.put(("edit", f"[x] Исходный файл удалён в корзину: {fname}"))
+            return self._convert_note(res, convert_fmt_n)
 
         try:
             if action == 'delete':
@@ -6578,6 +7069,12 @@ class App:
             if norm_error is not None:
                 inc('skipped_no_number')
                 q.put(("edit", f"[~] Пропущен файл: {fname} — {norm_error}"))
+                return
+
+            if convert_skip:
+                # PSD не конвертируется — файл пропускается (не копируется).
+                inc('convert_psd')
+                q.put(("edit", f"[~] Пропущен файл: {fname} — {convert_skip}"))
                 return
 
             if dup_variants:
@@ -6688,7 +7185,9 @@ class App:
                     return
                 res = self._write_target_file(src_file, target_file, fname, ext, action,
                                               resize, resize_w, resize_h, resize_dpi,
-                                              inc, q)
+                                              inc, q,
+                                              convert_fmt=(convert_fmt_n if convert_ext else None),
+                                              convert_quality=convert_quality)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
@@ -6699,8 +7198,9 @@ class App:
                 else:
                     journal['files'].append({'from': src_file, 'to': target_file})
                 note(new_name, target_file, file_size_or_none(target_file),
-                     label=('обнулить' if zero_name else None))
-                q.put(("edit", f"[+] Файл: {fname} → {new_name}{self._resize_note(res)}"))
+                     label=('обнулить' if zero_name else
+                            ('конвертировать' if convert_ext else None)))
+                q.put(("edit", f"[+] Файл: {fname} → {new_name}{finish_convert(res)}"))
             else:
                 if to_duplicates:
                     # «Копировать только дубликаты»: dst\_duplicates\<новое имя>,
@@ -6732,7 +7232,9 @@ class App:
                     return
                 res = self._write_target_file(src_file, target_file, fname, ext, action,
                                               resize, resize_w, resize_h, resize_dpi,
-                                              inc, q)
+                                              inc, q,
+                                              convert_fmt=(convert_fmt_n if convert_ext else None),
+                                              convert_quality=convert_quality)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
@@ -6748,8 +7250,9 @@ class App:
                 else:
                     journal['files'].append({'from': src_file, 'to': target_file})
                 note(new_name, target_file, file_size_or_none(target_file),
-                     label=('обнулить' if zero_name else None))
-                q.put(("edit", f"[+] Файл: {fname} → {target_file}{self._resize_note(res)}"))
+                     label=('обнулить' if zero_name else
+                            ('конвертировать' if convert_ext else None)))
+                q.put(("edit", f"[+] Файл: {fname} → {target_file}{finish_convert(res)}"))
         except Exception as e:
             if is_long_path_error(e):
                 # Длинный путь (WinError -2147024809) — отдельная группа отчёта
