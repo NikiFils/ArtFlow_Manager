@@ -2355,6 +2355,11 @@ ArtFlow Manager — краткое руководство
     Если конвертация не удалась (ошибка Pillow) — файл копируется
     (перемещается) как есть и с ИСХОДНЫМ расширением: имя не получает
     .jpg, если внутри остался PNG.
+    Если при этом файл с исходным именем — это сам исходник («В ту же
+    папку»), он остаётся на месте: сам в себя файл не копируется и
+    ошибкой это не считается. Галочка «Пропускать существующие»
+    действует и на запасную копию: файл с исходным именем в целевой
+    папке не перезаписывается, файл пропускается.
     При действии «Переместить» + ресайз/конвертация исходный файл
     уходит в Корзину Windows (send2trash), а не удаляется молча.
     Работает вместе с раскладкой по папкам артикулов, суффиксами/
@@ -6964,7 +6969,8 @@ class App:
 
     def _write_target_file(self, src_file, target_file, fname, ext, action,
                            resize=False, resize_w=0, resize_h=0, resize_dpi=72,
-                           inc=None, q=None, convert_fmt=None, convert_quality=100):
+                           inc=None, q=None, convert_fmt=None, convert_quality=100,
+                           skip=False):
         """Положить файл в target_file: обычное копирование/перенос или ресайз.
 
         При resize=True:
@@ -6979,6 +6985,14 @@ class App:
         конвертации отправляет в Корзину _process_file_item (safe_send2trash).
         Ошибка конвертации — файл копируется как есть с ИСХОДНЫМ расширением,
         в результат кладётся 'fallback_target' (реальный путь созданного файла).
+        Два краевых случая запасного варианта (skip — галочка «Пропускать
+        существующие»):
+          * fallback_target совпал с src_file (файл уже лежит на месте,
+            «В ту же папку») — копировать его на себя нельзя (shutil.copy →
+            SameFileError): ничего не делаем, res['fallback_same'] = True,
+            ошибкой это не считается;
+          * skip и файл с исходным именем уже есть в цели — не перезаписываем:
+            res['fallback_skipped'] = True, счётчик skipped_exists.
         Возвращает словарь результата ресайза/конвертации (или None, если не было).
         """
         ext_l = (ext or '').lower()
@@ -6987,6 +7001,15 @@ class App:
             target = dst or target_file
             if action == 'move': shutil.move(long_path(src_file), long_path(target))
             else: shutil.copy(long_path(src_file), long_path(target))
+
+        def same_path(a, b):
+            """Один и тот же путь? (нормализованные, без префикса \\\\?\\)."""
+            try:
+                pa = os.path.normcase(os.path.abspath(strip_long_path(a)))
+                pb = os.path.normcase(os.path.abspath(strip_long_path(b)))
+            except Exception:
+                return False
+            return pa == pb
 
         # --- Конвертация формата (Pillow) ---
         if convert_fmt:
@@ -7004,14 +7027,36 @@ class App:
             # Ошибка Pillow — предупреждение, файл не теряем: копируем как есть.
             # Расширение при этом НЕ подменяем на целевое: иначе в .jpg лежал бы PNG.
             if inc: inc('convert_failed')
+            res = dict(res or {})
+            fallback_target = os.path.splitext(target_file)[0] + ext
+            res['fallback_target'] = fallback_target
+            conv_name = normalize_convert_format(convert_fmt).upper()
+            # Файл уже лежит на месте под своим именем (fallback_target == src_file,
+            # «В ту же папку» и имя не менялось) — копировать его на себя нельзя:
+            # shutil.copy поднял бы SameFileError. Ничего не делаем, не ошибка.
+            if same_path(fallback_target, src_file):
+                res['fallback_same'] = True
+                if q:
+                    q.put(("edit", f"[~] Не удалось конвертировать {fname} в "
+                                   f"{conv_name}: {res.get('error')} — файл уже "
+                                   f"лежит на месте, копировать нечего"))
+                return res
+            # «Пропускать существующие» — как и для основной цели: чужой файл
+            # с исходным именем не перезаписываем.
+            if skip and safe_exists(fallback_target):
+                res['fallback_skipped'] = True
+                if inc: inc('skipped_exists')
+                if q:
+                    q.put(("edit", f"[~] Пропущен файл: {fname} — "
+                                   f"«{os.path.basename(fallback_target)}» уже "
+                                   f"существует (конвертация не удалась, "
+                                   f"запасная копия с исходным именем)"))
+                return res
             if q:
                 q.put(("edit", f"[!] Не удалось конвертировать {fname} в "
-                               f"{normalize_convert_format(convert_fmt).upper()}: "
-                               f"{res.get('error')} — файл скопирован как есть"))
-            fallback_target = os.path.splitext(target_file)[0] + ext
+                               f"{conv_name}: {res.get('error')} — файл "
+                               f"скопирован как есть"))
             plain(fallback_target)
-            res = dict(res or {})
-            res['fallback_target'] = fallback_target
             return res
 
         if not resize:
@@ -7321,7 +7366,16 @@ class App:
                                               resize, resize_w, resize_h, resize_dpi,
                                               inc, q,
                                               convert_fmt=(convert_fmt_n if convert_ext else None),
-                                              convert_quality=convert_quality)
+                                              convert_quality=convert_quality,
+                                              skip=skip)
+                if res and res.get('fallback_same'):
+                    # Конвертация не удалась, файл уже лежит на месте под своим
+                    # именем — копирования на себя не было, ошибкой не считаем.
+                    return
+                if res and res.get('fallback_skipped'):
+                    # Файл с исходным именем уже есть и включено «Пропускать
+                    # существующие» — пропуск (счётчик skipped_exists уже учтён).
+                    return
                 if res and res.get('fallback_target'):
                     # Конвертация не удалась — файл лежит с ИСХОДНЫМ расширением,
                     # поэтому имя/журнал/отчёт должны знать именно этот путь.
@@ -7370,7 +7424,16 @@ class App:
                                               resize, resize_w, resize_h, resize_dpi,
                                               inc, q,
                                               convert_fmt=(convert_fmt_n if convert_ext else None),
-                                              convert_quality=convert_quality)
+                                              convert_quality=convert_quality,
+                                              skip=skip)
+                if res and res.get('fallback_same'):
+                    # Конвертация не удалась, а файл с исходным именем — это сам
+                    # исходник (dst == папка-источник): копировать нечего, не ошибка.
+                    return
+                if res and res.get('fallback_skipped'):
+                    # Файл с исходным именем уже есть и включено «Пропускать
+                    # существующие» — пропуск (счётчик skipped_exists уже учтён).
+                    return
                 if res and res.get('fallback_target'):
                     # Конвертация не удалась — файл лежит с ИСХОДНЫМ расширением,
                     # поэтому имя/журнал/отчёт должны знать именно этот путь.

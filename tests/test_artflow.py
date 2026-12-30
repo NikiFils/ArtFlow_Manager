@@ -271,6 +271,90 @@ class TestConvertFallback(TempDirCase):
 
 
 # ============================================================
+#  2b. Краевые случаи fallback: тот же файл и «Пропускать существующие»
+# ============================================================
+
+class TestFallbackEdgeCases(TempDirCase):
+
+    def test_fallback_same_path_does_not_copy_onto_itself(self):
+        """«В ту же папку» + битый PNG → .jpg не получился:
+        fallback_target совпадает с исходником — копировать его на себя
+        нельзя (shutil.copy → SameFileError), ошибки быть не должно."""
+        src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
+        journal = make_journal()
+        stat = make_stat()
+        entries = []
+        app = make_app()
+        with mock.patch.object(af, "convert_image_file",
+                               return_value={"ok": False, "error": "boom"}), \
+                mock.patch.object(af.shutil, "copy") as copy:
+            app._process_file_item(
+                self.src_dir, "", "67256.PNG", "copy", "", "", "suffix",
+                "same", self.dst_dir, True, False, False,
+                journal, stat, None, convert_fmt="jpg", entries=entries)
+
+        self.assertFalse(copy.called)            # shutil.copy не вызывался
+        self.assertTrue(os.path.exists(src))     # файл цел и лежит на месте
+        with open(src, "rb") as f:
+            self.assertEqual(f.read(), b"PNGDATA")
+        self.assertEqual(sorted(os.listdir(self.src_dir)), ["67256.PNG"])
+        self.assertEqual(stat["errors"], 0)
+        self.assertEqual(stat["convert_failed"], 1)
+        self.assertEqual(stat["files_ok"], 0)
+        self.assertEqual(journal["files"], [])
+        self.assertEqual(entries, [])
+        log = drain_log(app)
+        self.assertNotIn("ОШИБКА", log)
+        self.assertIn("лежит на месте", log)
+
+    def test_fallback_respects_skip_existing(self):
+        """Ошибка конвертации + «Пропускать существующие»: файл с исходным
+        именем в целевой папке НЕ перезаписывается."""
+        write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
+        existing = write_file(os.path.join(self.dst_dir, "67256.PNG"), b"OLD")
+        journal = make_journal()
+        stat = make_stat()
+        app = make_app()
+        with mock.patch.object(af, "convert_image_file",
+                               return_value={"ok": False, "error": "boom"}):
+            app._process_file_item(
+                self.src_dir, "", "67256.PNG", "copy", "", "", "suffix",
+                "other", self.dst_dir, True, False, False,
+                journal, stat, None, convert_fmt="jpg")
+
+        with open(existing, "rb") as f:
+            self.assertEqual(f.read(), b"OLD")   # не перезаписан
+        self.assertEqual(stat["skipped_exists"], 1)
+        self.assertEqual(stat["errors"], 0)
+        self.assertEqual(stat["files_ok"], 0)
+        self.assertEqual(journal["files"], [])
+        log = drain_log(app)
+        self.assertIn("уже существует", log)
+        self.assertNotIn("ОШИБКА", log)
+
+    def test_fallback_overwrites_without_skip(self):
+        """Без галочки «Пропускать существующие» — как раньше: запасная
+        копия с исходным именем кладётся в целевую папку."""
+        write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
+        existing = write_file(os.path.join(self.dst_dir, "67256.PNG"), b"OLD")
+        journal = make_journal()
+        stat = make_stat()
+        app = make_app()
+        with mock.patch.object(af, "convert_image_file",
+                               return_value={"ok": False, "error": "boom"}):
+            app._process_file_item(
+                self.src_dir, "", "67256.PNG", "copy", "", "", "suffix",
+                "other", self.dst_dir, False, False, False,
+                journal, stat, None, convert_fmt="jpg")
+
+        with open(existing, "rb") as f:
+            self.assertEqual(f.read(), b"PNGDATA")
+        self.assertEqual(stat["files_ok"], 1)
+        self.assertEqual(stat["skipped_exists"], 0)
+        self.assertEqual(journal["files"][0]["to"], existing)
+
+
+# ============================================================
 #  3. Гипотеза 2: «Переместить» + ресайз/конвертация — исходник в Корзину
 # ============================================================
 
