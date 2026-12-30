@@ -1180,6 +1180,7 @@ REPORT_GROUP_TITLES = {
     'single': 'Одиночные',
     'zero': 'Обнуление имён',
     'longpaths': 'Длинные пути',
+    'broken': 'Битые файлы',
     'errors': 'Ошибки',
 }
 REPORT_GROUP_TAGS = {                   # тег подсветки в ScrolledText
@@ -1188,11 +1189,12 @@ REPORT_GROUP_TAGS = {                   # тег подсветки в ScrolledT
     'single': 'success',
     'zero': 'success',
     'longpaths': 'duplicate',           # жёлтый — предупреждение, не ошибка
+    'broken': 'duplicate',              # жёлтый — проблема с файлом, не сбой программы
     'errors': 'error',
 }
 # Группы «не для действий»: в них нет файлов в целевой папке — кнопки действий
 # в окне «Результаты операции» для них скрыты (только текст).
-REPORT_NO_ACTION_GROUPS = ('errors', 'longpaths')
+REPORT_NO_ACTION_GROUPS = ('errors', 'longpaths', 'broken')
 LOG_TAG_STYLES = {                      # цвета подсветки журналов
     'error': {'foreground': '#b91c1c'},                       # красный
     'success': {'foreground': '#15803d'},                     # зелёный
@@ -1223,16 +1225,29 @@ def action_label(action, where='other'):
     return 'копировать' if action == 'copy' else 'переместить'
 
 
-def make_report_entry(article, fname, action, target="", size=None, error=""):
-    """Одна строка факта операции для структуры отчёта."""
-    return {'article': str(article or "_"), 'file': str(fname or ""),
-            'action': str(action or ""), 'target': target or "",
-            'size': size, 'error': str(error or "")}
+def make_report_entry(article, fname, action, target="", size=None, error="",
+                      broken=False):
+    """Одна строка факта операции для структуры отчёта.
+
+    broken=True — битый файл (Pillow его не прочитал): в отчёте это отдельная
+    группа «Битые файлы», не «Ошибки» (проблема в файле, а не в программе).
+    """
+    ent = {'article': str(article or "_"), 'file': str(fname or ""),
+           'action': str(action or ""), 'target': target or "",
+           'size': size, 'error': str(error or "")}
+    if broken:
+        ent['broken'] = True
+    return ent
 
 
 def is_long_path_entry(entry):
     """True, если строка отчёта — ошибка длинного пути (WinError -2147024809)."""
     return LONG_PATH_ERROR_TEXT in str((entry or {}).get('error', ''))
+
+
+def is_broken_entry(entry):
+    """True, если строка отчёта — битый файл (не читается Pillow)."""
+    return bool((entry or {}).get('broken'))
 
 
 def build_editor_report(entries, zero_stats=None):
@@ -1246,12 +1261,17 @@ def build_editor_report(entries, zero_stats=None):
                    {'renamed': X, 'conflict': Y, 'same': Z} — группа-текст без файлов;
       longpaths  — файлы, до которых не достучаться из-за длинного пути
                    (WinError -2147024809): отдельная группа, НЕ «Ошибки»;
+      broken     — битые файлы (Pillow их не прочитал): отдельная группа,
+                   НЕ «Ошибки» — проблема в самом файле, а не в программе;
       errors     — файлы с прочей ошибкой.
     Пустых групп в структуре нет: чего не было — того нет.
     """
     entries = list(entries or [])
-    ok = [e for e in entries if not e.get('error')]
-    errors = [e for e in entries if e.get('error')]
+    # Битые файлы (Pillow не прочитал) — отдельная группа, не «Ошибки».
+    broken = [e for e in entries if is_broken_entry(e)]
+    rest = [e for e in entries if not is_broken_entry(e)]
+    ok = [e for e in rest if not e.get('error')]
+    errors = [e for e in rest if e.get('error')]
     # Длинные пути — отдельная группа (предупреждение), не «Ошибки».
     long_errors = [e for e in errors if is_long_path_entry(e)]
     errors = [e for e in errors if not is_long_path_entry(e)]
@@ -1285,13 +1305,16 @@ def build_editor_report(entries, zero_stats=None):
                                      f'Переименовано: {z_ren}',
                                      f'Пропущено (конфликт): {z_con}',
                                      f'Уже материнские: {z_same}']})
+    if broken:
+        groups.append(_group('broken', broken))
     if long_errors:
         groups.append(_group('longpaths', long_errors))
     if errors:
         groups.append(_group('errors', errors))
     return {'groups': groups, 'entries': entries, 'articles': len(by_article),
             'files': len(ok), 'errors': len(errors),
-            'long_paths': len(long_errors), 'interrupted': False}
+            'long_paths': len(long_errors), 'broken': len(broken),
+            'interrupted': False}
 
 
 def wrap_report_line(text, width=REPORT_LINE_WIDTH, indent="    "):
@@ -1363,10 +1386,12 @@ def report_structure_lines(structure, width=REPORT_LINE_WIDTH):
                 lines.extend((w, tag) for w in wrap_report_line(ln, width))
             continue
         if g.get('key') in REPORT_NO_ACTION_GROUPS:
-            # «Ошибки» и «Длинные пути» — строки-ошибки, файлов в целевой папке нет.
+            # «Ошибки», «Длинные пути», «Битые файлы» — строки-проблемы, файлов
+            # в целевой папке нет: отдельный блок «<Заголовок>: N» + список.
             lines.append((f"{g.get('title')}: {len(items)}", tag))
+            mark = '[~]' if g.get('key') == 'broken' else '[!]'
             for e in items[:200]:
-                text = f"  [!] {e.get('file', '')} — {e.get('error', '')}"
+                text = f"  {mark} {e.get('file', '')} — {e.get('error', '')}"
                 lines.extend((ln, tag) for ln in wrap_report_line(text, width))
         else:
             n_art = len({e.get('article', '') for e in items})
@@ -2352,14 +2377,18 @@ ArtFlow Manager — краткое руководство
     для PNG/WebP/TIFF альфа сохраняется, если она была в исходнике.
     Ресайз + конвертация: сначала изменение размера «в памяти», затем
     сохранение в нужный формат (один проход, без временных файлов).
-    Если конвертация не удалась (ошибка Pillow) — файл копируется
-    (перемещается) как есть и с ИСХОДНЫМ расширением: имя не получает
-    .jpg, если внутри остался PNG.
-    Если при этом файл с исходным именем — это сам исходник («В ту же
-    папку»), он остаётся на месте: сам в себя файл не копируется и
-    ошибкой это не считается. Галочка «Пропускать существующие»
-    действует и на запасную копию: файл с исходным именем в целевой
-    папке не перезаписывается, файл пропускается.
+    БИТЫЙ ФАЙЛ (ошибка Pillow — файл им не читается): файл НЕ копируется,
+    НЕ переименовывается и НЕ удаляется — остаётся как есть, целевой файл
+    не создаётся. В журнале:
+      [~] Пропущен: битый файл (не читается Pillow): <имя> — <ошибка>
+    В отчёте — отдельная группа «Битые файлы» (не «Ошибки»: видно, что
+    проблема в самом файле, а не в программе), в итоге — строка
+    «Битые файлы: N». То же правило действует и для «Изменять размер
+    изображений» (PNG/JPG): битый файл не копируется.
+    Файл не копируется сам в себя: если цель совпала с исходником
+    (например, «В другую папку», а целевая папка = папка-источник и имя
+    не менялось) — копирования нет, в журнале
+    «[~] Файл уже на месте: <имя>», ошибкой это не считается.
     При действии «Переместить» + ресайз/конвертация исходный файл
     уходит в Корзину Windows (send2trash), а не удаляется молча.
     Работает вместе с раскладкой по папкам артикулов, суффиксами/
@@ -2448,6 +2477,8 @@ ArtFlow Manager — краткое руководство
 
   Изменять размер изображений (PNG/JPG) — пропорции
     сохраняются; PSD не изменяется (копируется как есть).
+    Битый файл (Pillow его не прочитал) не копируется — пропускается
+    с пометкой в журнале и попадает в группу отчёта «Битые файлы».
     Требуется библиотека Pillow (необязательная).
 
 ═══════════════════════════════════════════════════════════
@@ -2465,6 +2496,8 @@ ArtFlow Manager — краткое руководство
     Обнуление имён  — итог опции «Обнулить имя до артикула»
                       (текст без файлов);
     Длинные пути    — файлы на длинных путях (WinError -2147024809);
+    Битые файлы     — файлы, которые не прочитала библиотека Pillow
+                      (в целевую папку они не копировались);
     Ошибки          — прочие ошибки.
 
   Кнопки на каждую группу:
@@ -2475,8 +2508,8 @@ ArtFlow Manager — краткое руководство
   Действия применяются к ЦЕЛЕВЫМ файлам операции (тем, что лежат
   в целевой папке). Если имя в выбранной папке уже занято — копия
   получит имя «файл (2).ext» (без перезаписи).
-  Для групп «Ошибки» и «Длинные пути» кнопок действий НЕТ — в них
-  нет файлов в целевой папке, показывается только текст ошибок.
+  Для групп «Ошибки», «Длинные пути» и «Битые файлы» кнопок действий НЕТ —
+  в них нет файлов в целевой папке, показывается только текст.
   Группа без файлов (итог «Обнуление имён») — тоже без кнопок.
   Нет групп для действий — окно сообщает «Нет групп для действий».
 
@@ -3583,7 +3616,8 @@ class OperationResultsDialog(tk.Toplevel):
                                anchor=tk.W, justify=tk.LEFT)
                 lbl.pack(anchor=tk.W, padx=8, pady=(6, 0))
                 body = "\n".join(
-                    f"  [!] {e.get('file', '')} — {e.get('error', '')}"
+                    f"  {'[~]' if key == 'broken' else '[!]'} {e.get('file', '')} — "
+                    f"{e.get('error', '')}"
                     for e in items[:self.ERROR_ROWS_LIMIT])
                 if len(items) > self.ERROR_ROWS_LIMIT:
                     body += f"\n  … ещё {len(items) - self.ERROR_ROWS_LIMIT}"
@@ -6360,7 +6394,7 @@ class App:
     def _editor_worker(self, source_items, filters, params, normalize=False, norm_want=None):
         t0 = datetime.datetime.now()
         stat = {'files_ok': 0, 'folders_ok': 0, 'errors': 0, 'deleted': 0,
-                'long_path': 0,
+                'long_path': 0, 'broken': 0,
                 'not_renamed': 0, 'skipped_no_match': 0, 'skipped_no_number': 0,
                 'skipped_exists': 0, 'skipped_same': 0,
                 'resize_png': 0, 'resize_jpg': 0, 'resize_padded': 0,
@@ -6649,6 +6683,11 @@ class App:
             # Длинные пути — не «Ошибки», а отдельная группа отчёта «Длинные пути».
             q.put(("edit", f"Длинные пути (WinError -2147024809): {stat['long_path']} — "
                            f"пропущено, см. группу «Длинные пути» в отчёте"))
+        if stat.get('broken', 0) > 0:
+            # Битые файлы (Pillow их не прочитал) — не «Ошибки», а отдельная
+            # группа отчёта «Битые файлы»: файлы не копируются, остаются как есть.
+            q.put(("edit", f"Битые файлы: {stat['broken']} — пропущено, "
+                           f"см. группу «Битые файлы» в отчёте"))
         total_skip = (stat['skipped_no_match'] + stat['skipped_no_number']
                       + stat['skipped_exists'] + stat['skipped_same'])
         q.put(("edit", f"Пропущено всего: {total_skip}"))
@@ -6667,8 +6706,8 @@ class App:
                    f"{stat['resize_padded']} шт., PSD пропущено "
                    f"{stat['resize_psd']} шт."))
             if stat['resize_failed'] > 0:
-                q.put(("edit", f"  • не удалось изменить размер (скопированы как есть): "
-                               f"{stat['resize_failed']}"))
+                q.put(("edit", f"  • не удалось изменить размер (битые файлы — "
+                               f"пропущены): {stat['resize_failed']}"))
         if dup_pass and duplicates_only:
             q.put(("edit", f"Дубликаты: {len(dup_articles)} артикулов, "
                            f"{stat['dup_files']} файлов скопировано в "
@@ -6690,7 +6729,7 @@ class App:
                 q.put(("edit", f"  • PSD не конвертируется (пропущено): {stat['convert_psd']}"))
             if stat['convert_failed'] > 0:
                 q.put(("edit", f"  • не удалось конвертировать "
-                               f"(скопированы как есть): {stat['convert_failed']}"))
+                               f"(битые файлы — пропущены): {stat['convert_failed']}"))
         q.put(("edit", "=" * 55))
 
         # --- СТРУКТУРА ОТЧЁТА (группы по факту операции) --------------------
@@ -6718,6 +6757,8 @@ class App:
         total_ok = stat['files_ok'] + stat['folders_ok']
         msg = (f"Готово. Успешно: {total_ok}, удалено: {stat['deleted']}, "
                f"пропущено: {total_skip}, ошибок: {stat['errors']}")
+        if stat.get('broken', 0) > 0:
+            msg += f", битых файлов: {stat['broken']}"
         if interrupted:
             msg = "⏹ Прервано. " + msg
         q.put(("DONE_EDIT", msg))
@@ -6969,38 +7010,34 @@ class App:
 
     def _write_target_file(self, src_file, target_file, fname, ext, action,
                            resize=False, resize_w=0, resize_h=0, resize_dpi=72,
-                           inc=None, q=None, convert_fmt=None, convert_quality=100,
-                           skip=False):
+                           inc=None, q=None, convert_fmt=None, convert_quality=100):
         """Положить файл в target_file: обычное копирование/перенос или ресайз.
 
         При resize=True:
           * .png/.jpg/.jpeg — размер меняется через Pillow (resize_image_file),
             пропорции сохраняются, обрезки нет;
           * .psd — НЕ изменяется, копируется как есть (учитывается в статистике);
-          * прочие расширения — как есть;
-          * ошибка Pillow — предупреждение с именем файла, файл копируется как есть.
+          * прочие расширения — как есть.
         При convert_fmt: файл пересохраняется в этот формат (convert_image_file);
         если одновременно resize=True — размер меняется «в памяти» ДО конвертации.
         При «move» исходник здесь НЕ удаляется: его после успешного ресайза/
         конвертации отправляет в Корзину _process_file_item (safe_send2trash).
-        Ошибка конвертации — файл копируется как есть с ИСХОДНЫМ расширением,
-        в результат кладётся 'fallback_target' (реальный путь созданного файла).
-        Два краевых случая запасного варианта (skip — галочка «Пропускать
-        существующие»):
-          * fallback_target совпал с src_file (файл уже лежит на месте,
-            «В ту же папку») — копировать его на себя нельзя (shutil.copy →
-            SameFileError): ничего не делаем, res['fallback_same'] = True,
-            ошибкой это не считается;
-          * skip и файл с исходным именем уже есть в цели — не перезаписываем:
-            res['fallback_skipped'] = True, счётчик skipped_exists.
-        Возвращает словарь результата ресайза/конвертации (или None, если не было).
+
+        БИТЫЙ ФАЙЛ (ошибка Pillow — файл им не читается): НЕ копируем, НЕ
+        переименовываем и НЕ удаляем — файл остаётся как есть, целевой файл не
+        создаётся. В результат кладётся res['broken'] = True (+ res['error'] —
+        текст ошибки), в лог — «[~] Пропущен: битый файл (не читается Pillow):
+        <имя> — <ошибка>».
+
+        Файл не копируется сам в себя: если цель совпала с исходником
+        (например, «В другую папку», а целевая папка = папка-источник и имя не
+        менялось), копирования нет — res['same'] = True (иначе shutil.copy /
+        shutil.move подняли бы SameFileError).
+
+        Возвращает словарь результата ресайза/конвертации (или None, если не
+        было; для обычного копирования возможен {'same': True}).
         """
         ext_l = (ext or '').lower()
-
-        def plain(dst=None):
-            target = dst or target_file
-            if action == 'move': shutil.move(long_path(src_file), long_path(target))
-            else: shutil.copy(long_path(src_file), long_path(target))
 
         def same_path(a, b):
             """Один и тот же путь? (нормализованные, без префикса \\\\?\\)."""
@@ -7010,6 +7047,37 @@ class App:
             except Exception:
                 return False
             return pa == pb
+
+        def plain(dst=None):
+            """Скопировать/переместить файл как есть.
+
+            None — сделано; словарь — особый случай (цель совпала с исходником:
+            {'same': True} — файл сам в себя не копируется, иначе shutil.copy /
+            shutil.move подняли бы SameFileError).
+            """
+            target = dst or target_file
+            if same_path(target, src_file):
+                return {'same': True}
+            if action == 'move': shutil.move(long_path(src_file), long_path(target))
+            else: shutil.copy(long_path(src_file), long_path(target))
+            return None
+
+        def broken(res):
+            """Битый файл (Pillow его не прочитал): НЕ копируем, оставляем как есть.
+
+            Целевой файл не создаётся, исходник не тронут. В лог — «[~] Пропущен:
+            битый файл (не читается Pillow): <имя> — <ошибка>», в результат —
+            res['broken'] = True (вызывающий пишет файл в группу «Битые файлы»).
+            """
+            res = dict(res or {})
+            res['ok'] = False
+            res['broken'] = True
+            err = res.get('error') or 'не читается Pillow'
+            res['error'] = err
+            if q:
+                q.put(("edit", f"[~] Пропущен: битый файл (не читается Pillow): "
+                               f"{fname} — {err}"))
+            return res
 
         # --- Конвертация формата (Pillow) ---
         if convert_fmt:
@@ -7024,47 +7092,17 @@ class App:
                 # (_process_file_item) через safe_send2trash — в Корзину,
                 # а не os.remove мимо неё.
                 return res
-            # Ошибка Pillow — предупреждение, файл не теряем: копируем как есть.
-            # Расширение при этом НЕ подменяем на целевое: иначе в .jpg лежал бы PNG.
+            # Ошибка Pillow — файл битый (не читается): НЕ копируем и НЕ создаём
+            # целевой файл, исходник остаётся как есть.
             if inc: inc('convert_failed')
-            res = dict(res or {})
-            fallback_target = os.path.splitext(target_file)[0] + ext
-            res['fallback_target'] = fallback_target
-            conv_name = normalize_convert_format(convert_fmt).upper()
-            # Файл уже лежит на месте под своим именем (fallback_target == src_file,
-            # «В ту же папку» и имя не менялось) — копировать его на себя нельзя:
-            # shutil.copy поднял бы SameFileError. Ничего не делаем, не ошибка.
-            if same_path(fallback_target, src_file):
-                res['fallback_same'] = True
-                if q:
-                    q.put(("edit", f"[~] Не удалось конвертировать {fname} в "
-                                   f"{conv_name}: {res.get('error')} — файл уже "
-                                   f"лежит на месте, копировать нечего"))
-                return res
-            # «Пропускать существующие» — как и для основной цели: чужой файл
-            # с исходным именем не перезаписываем.
-            if skip and safe_exists(fallback_target):
-                res['fallback_skipped'] = True
-                if inc: inc('skipped_exists')
-                if q:
-                    q.put(("edit", f"[~] Пропущен файл: {fname} — "
-                                   f"«{os.path.basename(fallback_target)}» уже "
-                                   f"существует (конвертация не удалась, "
-                                   f"запасная копия с исходным именем)"))
-                return res
-            if q:
-                q.put(("edit", f"[!] Не удалось конвертировать {fname} в "
-                               f"{conv_name}: {res.get('error')} — файл "
-                               f"скопирован как есть"))
-            plain(fallback_target)
-            return res
+            return broken(res)
 
         if not resize:
-            plain()
-            return None
+            return plain()
         if ext_l in PSD_EXTS:
             if inc: inc('resize_psd')
-            plain()
+            out = plain()
+            if out: return out
             return {'ok': True, 'kind': 'psd', 'skipped': True}
         if ext_l in RESIZE_EXTS:
             res = resize_image_file(src_file, target_file, resize_w, resize_h, resize_dpi)
@@ -7074,15 +7112,10 @@ class App:
                     inc('resize_png' if res.get('kind') == 'png' else 'resize_jpg')
                     if res.get('padded'): inc('resize_padded')
                 return res
-            # Ошибка Pillow — предупреждение с именем файла, но файл не теряем.
+            # Ошибка Pillow — файл битый: не копируем, оставляем как есть.
             if inc: inc('resize_failed')
-            if q:
-                q.put(("edit", f"[!] Не удалось изменить размер {fname}: "
-                               f"{res.get('error')} — файл скопирован как есть"))
-            plain()
-            return res
-        plain()
-        return None
+            return broken(res)
+        return plain()
 
     def _process_file_item(self, src_folder, rel_folder, fname,
                            action, ren_from, ren_to, add_pos,
@@ -7155,13 +7188,13 @@ class App:
             else: stat[key] += delta
 
         # Запись факта операции в структуру отчёта
-        # (группы «дубликаты» / «_pr» / «одиночные» / «ошибки»).
-        def note(fname_new, target, size=None, error="", label=None):
+        # (группы «дубликаты» / «_pr» / «одиночные» / «битые файлы» / «ошибки»).
+        def note(fname_new, target, size=None, error="", label=None, broken=False):
             if entries is None:
                 return
             ent = make_report_entry(article, fname_new,
                                     label or action_label(action, where),
-                                    target or "", size, error)
+                                    target or "", size, error, broken=broken)
             if entries_lock:
                 with entries_lock: entries.append(ent)
             else:
@@ -7293,6 +7326,13 @@ class App:
                     res = self._write_target_file(src_file, vpath, fname, ext, 'copy',
                                                   resize, resize_w, resize_h, resize_dpi,
                                                   inc, q)
+                    if res and res.get('broken'):
+                        # Битый файл (Pillow не прочитал): копия не создаётся, и
+                        # остальные суффиксы пробовать незачем — файл-то один.
+                        inc('broken')
+                        note(fname, "", None, res.get('error') or 'не читается Pillow',
+                             broken=True)
+                        break
                     if upd_date:
                         set_file_times_now(vpath)
                     made += 1
@@ -7366,21 +7406,20 @@ class App:
                                               resize, resize_w, resize_h, resize_dpi,
                                               inc, q,
                                               convert_fmt=(convert_fmt_n if convert_ext else None),
-                                              convert_quality=convert_quality,
-                                              skip=skip)
-                if res and res.get('fallback_same'):
-                    # Конвертация не удалась, файл уже лежит на месте под своим
-                    # именем — копирования на себя не было, ошибкой не считаем.
+                                              convert_quality=convert_quality)
+                if res and res.get('same'):
+                    # Цель совпала с исходником (тот же путь) — файл сам в себя
+                    # не копируется (shutil.copy → SameFileError): он уже на
+                    # месте, ошибкой это не считается.
+                    q.put(("edit", f"[~] Файл уже на месте: {fname}"))
                     return
-                if res and res.get('fallback_skipped'):
-                    # Файл с исходным именем уже есть и включено «Пропускать
-                    # существующие» — пропуск (счётчик skipped_exists уже учтён).
+                if res and res.get('broken'):
+                    # Битый файл (Pillow не прочитал): НЕ копируем и не трогаем —
+                    # исходник остаётся как есть, файл идёт в группу «Битые файлы».
+                    inc('broken')
+                    note(fname, "", None, res.get('error') or 'не читается Pillow',
+                         broken=True)
                     return
-                if res and res.get('fallback_target'):
-                    # Конвертация не удалась — файл лежит с ИСХОДНЫМ расширением,
-                    # поэтому имя/журнал/отчёт должны знать именно этот путь.
-                    target_file = res['fallback_target']
-                    new_name = os.path.basename(target_file)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
@@ -7424,21 +7463,20 @@ class App:
                                               resize, resize_w, resize_h, resize_dpi,
                                               inc, q,
                                               convert_fmt=(convert_fmt_n if convert_ext else None),
-                                              convert_quality=convert_quality,
-                                              skip=skip)
-                if res and res.get('fallback_same'):
-                    # Конвертация не удалась, а файл с исходным именем — это сам
-                    # исходник (dst == папка-источник): копировать нечего, не ошибка.
+                                              convert_quality=convert_quality)
+                if res and res.get('same'):
+                    # Цель совпала с исходником — это сам исходник (например,
+                    # «В другую папку», а целевая папка = папка-источник и имя не
+                    # менялось): копировать файл сам в себя нельзя, он уже на месте.
+                    q.put(("edit", f"[~] Файл уже на месте: {fname}"))
                     return
-                if res and res.get('fallback_skipped'):
-                    # Файл с исходным именем уже есть и включено «Пропускать
-                    # существующие» — пропуск (счётчик skipped_exists уже учтён).
+                if res and res.get('broken'):
+                    # Битый файл (Pillow не прочитал): НЕ копируем и не трогаем —
+                    # исходник остаётся как есть, файл идёт в группу «Битые файлы».
+                    inc('broken')
+                    note(fname, "", None, res.get('error') or 'не читается Pillow',
+                         broken=True)
                     return
-                if res and res.get('fallback_target'):
-                    # Конвертация не удалась — файл лежит с ИСХОДНЫМ расширением,
-                    # поэтому имя/журнал/отчёт должны знать именно этот путь.
-                    target_file = res['fallback_target']
-                    new_name = os.path.basename(target_file)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)

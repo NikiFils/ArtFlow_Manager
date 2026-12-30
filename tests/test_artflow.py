@@ -212,34 +212,44 @@ class TestPureFunctions(unittest.TestCase):
 
 
 # ============================================================
-#  2. Гипотеза 1: расширение при неудачной конвертации
+#  2. Битые файлы: Pillow их не прочитал → не копируем, в отчёт
 # ============================================================
 
 class TestConvertFallback(TempDirCase):
 
-    def test_write_target_file_fallback_keeps_original_ext(self):
-        """Ошибка Pillow → копия с ИСХОДНЫМ расширением + fallback_target."""
+    def test_write_target_file_broken_file_not_copied(self):
+        """Ошибка Pillow (битый файл) → НЕ копируем: ни .jpg, ни копии
+        с исходным расширением не создано, исходник не тронут."""
         src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
         target_jpg = os.path.join(self.dst_dir, "67256.jpg")
         app = make_app()
         with mock.patch.object(af, "convert_image_file",
-                               return_value={"ok": False, "error": "boom"}) as conv:
+                               return_value={"ok": False,
+                                             "error": "cannot identify image file"}) as conv:
             res = app._write_target_file(src, target_jpg, "67256.PNG", ".PNG",
-                                         "copy", convert_fmt="jpg")
+                                         "copy", q=app.log_queue,
+                                         convert_fmt="jpg")
         # Pillow пытались вызвать с целевым .jpg
         self.assertTrue(conv.call_args[0][1].lower().endswith(".jpg"))
-        fallback = os.path.join(self.dst_dir, "67256.PNG")
-        self.assertEqual(res.get("fallback_target"), fallback)
-        self.assertTrue(os.path.exists(fallback))
-        with open(fallback, "rb") as f:
-            self.assertEqual(f.read(), b"PNGDATA")
-        # .jpg с PNG-содержимым НЕ создан
+        # файл помечен как битый, запасной копии (fallback) больше нет
+        self.assertTrue(res.get("broken"))
+        self.assertEqual(res.get("error"), "cannot identify image file")
+        self.assertNotIn("fallback_target", res)
+        self.assertEqual(os.listdir(self.dst_dir), [])     # НИЧЕГО не создано
         self.assertFalse(os.path.exists(target_jpg))
-        self.assertTrue(os.path.exists(src))
+        self.assertFalse(os.path.exists(os.path.join(self.dst_dir, "67256.PNG")))
+        self.assertTrue(os.path.exists(src))               # исходник цел
+        with open(src, "rb") as f:
+            self.assertEqual(f.read(), b"PNGDATA")
+        log = drain_log(app)
+        self.assertIn("битый файл", log)
+        self.assertIn("не читается Pillow", log)
+        self.assertIn("cannot identify image file", log)
 
-    def test_process_file_item_resets_name_on_fallback(self):
-        """После ошибки конвертации имя/журнал/отчёт — по реальному файлу."""
-        write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
+    def test_process_file_item_skips_broken_file(self):
+        """Битый файл в _process_file_item: не files_ok, не в журнал,
+        в отчёте — группа «Битые файлы» (не «Ошибки»), в логе «битый файл»."""
+        write_file(os.path.join(self.src_dir, "67256.PNG"), b"not an image")
         journal = make_journal()
         stat = make_stat()
         entries = []
@@ -251,35 +261,29 @@ class TestConvertFallback(TempDirCase):
                 "other", self.dst_dir, True, False, False,
                 journal, stat, None, convert_fmt="jpg", entries=entries)
 
-        fallback = os.path.join(self.dst_dir, "67256.PNG")
-        self.assertTrue(os.path.exists(fallback))
-        self.assertEqual(sorted(os.listdir(self.dst_dir)), ["67256.PNG"])
-        # журнал знает реальный путь, содержимое НЕ менялось
-        self.assertEqual(len(journal["files"]), 1)
-        ent = journal["files"][0]
-        self.assertEqual(ent["to"], fallback)
-        self.assertNotIn("content_changed", ent)
-        # в отчёте — обычное действие, а не «конвертировать»
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0]["file"], "67256.PNG")
-        self.assertEqual(entries[0]["action"], "копировать")
+        self.assertEqual(os.listdir(self.dst_dir), [])     # целевой файл не создан
+        self.assertEqual(journal["files"], [])             # и откатывать нечего
+        self.assertEqual(stat["errors"], 0)                # это НЕ «Ошибка»
         self.assertEqual(stat["convert_failed"], 1)
-        self.assertEqual(stat["files_ok"], 1)
+        self.assertEqual(stat["broken"], 1)
+        self.assertEqual(stat["files_ok"], 0)
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].get("broken"))
+        struct = af.build_editor_report(entries)
+        keys = [g["key"] for g in struct["groups"]]
+        self.assertIn("broken", keys)                      # группа «Битые файлы»
+        self.assertNotIn("errors", keys)                   # отдельно от «Ошибки»
+        self.assertEqual(struct["broken"], 1)
+        lines = [t for t, _tag in af.report_structure_lines(struct)]
+        self.assertIn("Битые файлы: 1", lines)
         log = drain_log(app)
-        self.assertIn("не удалось конвертировать", log.lower())
-        self.assertNotIn("67256.jpg", log)
+        self.assertIn("битый файл", log)
+        self.assertNotIn("ОШИБКА", log)
 
 
-# ============================================================
-#  2b. Краевые случаи fallback: тот же файл и «Пропускать существующие»
-# ============================================================
-
-class TestFallbackEdgeCases(TempDirCase):
-
-    def test_fallback_same_path_does_not_copy_onto_itself(self):
-        """«В ту же папку» + битый PNG → .jpg не получился:
-        fallback_target совпадает с исходником — копировать его на себя
-        нельзя (shutil.copy → SameFileError), ошибки быть не должно."""
+    def test_broken_file_same_folder_not_touched(self):
+        """«В ту же папку» + битый PNG: файл остаётся на месте, .jpg не создан,
+        копирования нет, ошибки нет, файл — в группе «Битые файлы»."""
         src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
         journal = make_journal()
         stat = make_stat()
@@ -300,16 +304,18 @@ class TestFallbackEdgeCases(TempDirCase):
         self.assertEqual(sorted(os.listdir(self.src_dir)), ["67256.PNG"])
         self.assertEqual(stat["errors"], 0)
         self.assertEqual(stat["convert_failed"], 1)
+        self.assertEqual(stat["broken"], 1)
         self.assertEqual(stat["files_ok"], 0)
         self.assertEqual(journal["files"], [])
-        self.assertEqual(entries, [])
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].get("broken"))
         log = drain_log(app)
         self.assertNotIn("ОШИБКА", log)
-        self.assertIn("лежит на месте", log)
+        self.assertIn("битый файл", log)
 
-    def test_fallback_respects_skip_existing(self):
-        """Ошибка конвертации + «Пропускать существующие»: файл с исходным
-        именем в целевой папке НЕ перезаписывается."""
+    def test_broken_file_does_not_overwrite_existing(self):
+        """Битый файл + «Пропускать существующие»: файл в цели не
+        перезаписывается — вообще ничего не копируется."""
         write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
         existing = write_file(os.path.join(self.dst_dir, "67256.PNG"), b"OLD")
         journal = make_journal()
@@ -324,34 +330,180 @@ class TestFallbackEdgeCases(TempDirCase):
 
         with open(existing, "rb") as f:
             self.assertEqual(f.read(), b"OLD")   # не перезаписан
-        self.assertEqual(stat["skipped_exists"], 1)
+        self.assertEqual(sorted(os.listdir(self.dst_dir)), ["67256.PNG"])
         self.assertEqual(stat["errors"], 0)
+        self.assertEqual(stat["broken"], 1)
         self.assertEqual(stat["files_ok"], 0)
         self.assertEqual(journal["files"], [])
         log = drain_log(app)
-        self.assertIn("уже существует", log)
+        self.assertIn("битый файл", log)
         self.assertNotIn("ОШИБКА", log)
 
-    def test_fallback_overwrites_without_skip(self):
-        """Без галочки «Пропускать существующие» — как раньше: запасная
-        копия с исходным именем кладётся в целевую папку."""
-        write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
-        existing = write_file(os.path.join(self.dst_dir, "67256.PNG"), b"OLD")
+    def test_broken_file_move_keeps_source(self):
+        """«Переместить» + битый файл: исходник НЕ удаляется и не двигается."""
+        src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
         journal = make_journal()
         stat = make_stat()
         app = make_app()
         with mock.patch.object(af, "convert_image_file",
+                               return_value={"ok": False, "error": "boom"}), \
+                mock.patch.object(af, "safe_send2trash") as trash:
+            app._process_file_item(
+                self.src_dir, "", "67256.PNG", "move", "", "", "suffix",
+                "other", self.dst_dir, True, False, False,
+                journal, stat, None, convert_fmt="jpg", convert_delete_src=True)
+
+        self.assertFalse(trash.called)                       # Корзина не тронута
+        self.assertTrue(os.path.exists(src))                 # исходник на месте
+        self.assertEqual(os.listdir(self.dst_dir), [])
+        self.assertEqual(journal["files"], [])
+        self.assertEqual(journal["deleted"], [])
+        self.assertEqual(stat["broken"], 1)
+        self.assertEqual(stat["errors"], 0)
+
+    def test_broken_file_resize_not_copied(self):
+        """То же для «Изменять размер»: битый PNG не копируется."""
+        src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"not an image")
+        journal = make_journal()
+        stat = make_stat()
+        entries = []
+        app = make_app()
+        with mock.patch.object(af, "resize_image_file",
+                               return_value={"ok": False,
+                                             "error": "cannot identify image file"}):
+            app._process_file_item(
+                self.src_dir, "", "67256.PNG", "copy", "", "", "suffix",
+                "other", self.dst_dir, True, False, False,
+                journal, stat, None, resize=True, resize_w=100, resize_h=100,
+                entries=entries)
+
+        self.assertEqual(os.listdir(self.dst_dir), [])
+        self.assertTrue(os.path.exists(src))
+        self.assertEqual(stat["resize_failed"], 1)
+        self.assertEqual(stat["broken"], 1)
+        self.assertEqual(stat["files_ok"], 0)
+        self.assertEqual(journal["files"], [])
+        self.assertTrue(entries[0].get("broken"))
+        self.assertIn("битый файл", drain_log(app))
+
+    def test_dup_variants_broken_file_not_duplicated(self):
+        """«Дублировать с суффиксами» + ресайз + битый файл: копий нет."""
+        write_file(os.path.join(self.src_dir, "67256.PNG"), b"not an image")
+        journal = make_journal()
+        stat = make_stat()
+        entries = []
+        app = make_app()
+        with mock.patch.object(af, "resize_image_file",
                                return_value={"ok": False, "error": "boom"}):
             app._process_file_item(
                 self.src_dir, "", "67256.PNG", "copy", "", "", "suffix",
-                "other", self.dst_dir, False, False, False,
-                journal, stat, None, convert_fmt="jpg")
+                "other", self.dst_dir, True, False, False,
+                journal, stat, None, dup_variants=True,
+                variant_suffixes=["_01", "_pr"], resize=True,
+                resize_w=100, resize_h=100, entries=entries)
 
-        with open(existing, "rb") as f:
+        self.assertEqual(os.listdir(self.dst_dir), [])
+        self.assertEqual(stat["variant_files"], 0)
+        self.assertEqual(stat["broken"], 1)
+        self.assertEqual(stat["files_ok"], 0)
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].get("broken"))
+        self.assertNotIn("ОШИБКА", drain_log(app))
+
+# ============================================================
+#  2b. Группа «Битые файлы» в отчёте (отдельно от «Ошибки»)
+# ============================================================
+
+class TestBrokenReportGroup(TempDirCase):
+
+    def _structure(self):
+        entries = [
+            af.make_report_entry("67256", "67256.PNG", "копировать", "", None,
+                                 "cannot identify image file", broken=True),
+            af.make_report_entry("67256", "67256_01.jpg", "копировать",
+                                 os.path.join(self.dst_dir, "67256_01.jpg")),
+            af.make_report_entry("67256", "67256_02.jpg", "копировать", "", None,
+                                 "нет доступа"),
+        ]
+        return af.build_editor_report(entries)
+
+    def test_broken_group_separate_from_errors(self):
+        struct = self._structure()
+        by_key = {g["key"]: g for g in struct["groups"]}
+        self.assertEqual(by_key["broken"]["title"], "Битые файлы")
+        self.assertEqual(by_key["errors"]["title"], "Ошибки")
+        self.assertEqual([e["file"] for e in by_key["broken"]["items"]],
+                         ["67256.PNG"])
+        self.assertEqual([e["file"] for e in by_key["errors"]["items"]],
+                         ["67256_02.jpg"])
+        self.assertEqual(struct["broken"], 1)
+        self.assertEqual(struct["errors"], 1)
+        # битый файл не считается успешным (в «Одиночные» не попал)
+        self.assertEqual([e["file"] for e in by_key["single"]["items"]],
+                         ["67256_01.jpg"])
+        # группа-предупреждение: файлов в целевой папке нет, кнопок действий нет
+        self.assertEqual(by_key["broken"]["tag"], "duplicate")
+        self.assertIn("broken", af.REPORT_NO_ACTION_GROUPS)
+
+    def test_broken_block_in_report_text(self):
+        struct = self._structure()
+        texts = [t for t, _tag in af.report_structure_lines(struct)]
+        self.assertIn("Битые файлы: 1", texts)
+        self.assertTrue(any("67256.PNG — cannot identify image file" in t
+                            for t in texts))
+        self.assertIn("Ошибки: 1", texts)          # свой отдельный блок
+
+    def test_broken_rows_in_csv(self):
+        struct = self._structure()
+        csv_path = os.path.join(self.tmp, "report.csv")
+        rows = af.write_report_csv(struct, csv_path)
+        self.assertEqual(rows, 3)
+        with open(csv_path, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        self.assertIn("Битые файлы", text)
+        self.assertIn("ошибка: cannot identify image file", text)
+
+
+# ============================================================
+#  2c. SameFileError без конвертации: цель = сам исходник
+# ============================================================
+
+class TestSamePathCopy(TempDirCase):
+
+    def test_write_target_file_same_path_reports_same(self):
+        """Цель совпала с исходником — копирования нет, res['same'] = True."""
+        src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
+        app = make_app()
+        res = app._write_target_file(src, src, "67256.PNG", ".PNG", "copy")
+        self.assertTrue(res.get("same"))
+        self.assertTrue(os.path.exists(src))
+        with open(src, "rb") as f:
             self.assertEqual(f.read(), b"PNGDATA")
-        self.assertEqual(stat["files_ok"], 1)
-        self.assertEqual(stat["skipped_exists"], 0)
-        self.assertEqual(journal["files"][0]["to"], existing)
+
+    def test_other_folder_same_dir_does_not_copy_onto_itself(self):
+        """«В другую папку», целевая папка = папка-источник, имя не меняется:
+        shutil.copy не вызывается (иначе SameFileError), ошибки нет."""
+        src = write_file(os.path.join(self.src_dir, "67256.PNG"), b"PNGDATA")
+        journal = make_journal()
+        stat = make_stat()
+        entries = []
+        app = make_app()
+        with mock.patch.object(af.shutil, "copy") as copy:
+            app._process_file_item(
+                self.src_dir, "", "67256.PNG", "copy", "", "", "suffix",
+                "other", self.src_dir, False, False, False,
+                journal, stat, None, entries=entries)
+
+        self.assertFalse(copy.called)                   # сам в себя не копируем
+        self.assertEqual(sorted(os.listdir(self.src_dir)), ["67256.PNG"])
+        self.assertTrue(os.path.exists(src))
+        self.assertEqual(stat["errors"], 0)
+        self.assertEqual(stat["files_ok"], 0)
+        self.assertEqual(journal["files"], [])
+        self.assertEqual(entries, [])
+        log = drain_log(app)
+        self.assertIn("Файл уже на месте", log)
+        self.assertNotIn("ОШИБКА", log)
 
 
 # ============================================================
