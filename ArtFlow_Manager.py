@@ -465,6 +465,10 @@ else:
 
 SETTINGS_FILE = os.path.join(APPLICATION_PATH, "settings.json")
 JOURNAL_FILE = os.path.join(APPLICATION_PATH, "last_operation.json")
+# Карта восстановления: временное имя файла, удалённого через %TEMP%\artflow_trash
+# (ступень 3 safe_send2trash), → его исходный путь. Нужна, чтобы после
+# «Восстановить» из Корзины Windows знать, куда файл должен вернуться.
+RESTORE_MAP_FILE = os.path.join(APPLICATION_PATH, "restore_map.json")
 
 VK_V, VK_C, VK_X, VK_A = 86, 67, 88, 65
 VK_INSERT, VK_DELETE = 45, 46
@@ -1044,6 +1048,51 @@ def short_path_83(path):
         return None
 
 
+def load_restore_map():
+    """Прочитать restore_map.json (словарь: временное имя → исходный путь).
+
+    Битый или отсутствующий файл — пустой словарь (карта не обязательна
+    для работы программы, она только помогает вернуть файл на место).
+    """
+    try:
+        with open(RESTORE_MAP_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_restore_map(data):
+    """Записать restore_map.json. Возвращает True при успехе."""
+    try:
+        with open(RESTORE_MAP_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+        return True
+    except Exception:
+        return False
+
+
+def remember_restore_point(tmp_name, original_path):
+    """Записать в restore_map.json: «af_<ts>_<pid>.<ext>» → исходный путь."""
+    try:
+        data = load_restore_map()
+        data[str(tmp_name)] = str(original_path)
+        return save_restore_map(data)
+    except Exception:
+        return False
+
+
+def forget_restore_point(tmp_name):
+    """Убрать запись из restore_map.json (файл вернули на место)."""
+    try:
+        data = load_restore_map()
+        if str(tmp_name) in data:
+            del data[str(tmp_name)]
+            save_restore_map(data)
+    except Exception:
+        pass
+
+
 def safe_send2trash(path):
     """Удалить файл/папку в Корзину Windows с поддержкой длинных путей.
 
@@ -1055,11 +1104,16 @@ def safe_send2trash(path):
       2) короткое 8.3-имя (GetShortPathNameW), если на томе есть короткие имена;
       3) объект переносится во временную папку с коротким путём и удаляется
          в Корзину уже оттуда (данные не теряются, «Восстановить» работает).
+         Временное имя (af_<ts>_<pid>.<ext>) и исходный путь пишутся в
+         restore_map.json — иначе «Восстановить» из Корзины вернуло бы
+         файл в %TEMP%\\artflow_trash, а не на прежнее место.
     После каждой попытки проверяем, что объекта больше нет: бывает, что вызов
     «прошёл», а файл остался (оболочка молча отказала) — тогда идём к
     следующей попытке. Раньше при пути, который по старой границе 260 считался
     коротким, функция сразу поднимала ошибку и файл не удалялся.
-    Возвращает True. Если не сработало ничего — поднимает первую ошибку.
+    Возвращает словарь (истинный): {'ok': True, 'via': 'send2trash' | 'short83'
+    | 'temp'} — для 'temp' ещё ключ 'tmp' (путь в %TEMP%\\artflow_trash).
+    Если не сработало ничего — поднимает первую ошибку.
     """
     raw = str(path)
     first_err = None
@@ -1067,7 +1121,7 @@ def safe_send2trash(path):
     try:
         send2trash(long_path(raw))
         if not safe_exists(raw):
-            return True
+            return {'ok': True, 'via': 'send2trash'}
         first_err = OSError(LONG_PATH_ERROR_TEXT)
     except Exception as e:
         first_err = e
@@ -1077,7 +1131,7 @@ def safe_send2trash(path):
         try:
             send2trash(short)
             if not safe_exists(raw):
-                return True
+                return {'ok': True, 'via': 'short83'}
         except Exception:
             pass
     # 3) перенос во временную папку с коротким путём и удаление оттуда
@@ -1092,21 +1146,25 @@ def safe_send2trash(path):
         raise first_err
     clean = raw.rstrip('\\/')
     base, ext = os.path.splitext(os.path.basename(clean))
-    tmp_dst = os.path.join(
-        tmp_root, f"af_{int(time.time() * 1000)}_{os.getpid()}{ext}")
+    tmp_name = f"af_{int(time.time() * 1000)}_{os.getpid()}{ext}"
+    tmp_dst = os.path.join(tmp_root, tmp_name)
     try:
         shutil.move(long_path(raw), long_path(tmp_dst))
     except Exception:
         raise first_err
+    # Карта восстановления: временное имя → исходный путь (до удаления в Корзину,
+    # чтобы при «Восстановить» из Корзины знать, куда файл должен вернуться).
+    remember_restore_point(tmp_name, raw)
     try:
         send2trash(tmp_dst)
     except Exception:
+        forget_restore_point(tmp_name)
         try:                                    # вернуть на место — не теряем файл
             shutil.move(long_path(tmp_dst), long_path(raw))
         except Exception:
             pass
         raise first_err
-    return True
+    return {'ok': True, 'via': 'temp', 'tmp': tmp_dst}
 
 
 # ---------- СТРУКТУРА ОТЧЁТА РЕДАКТОРА (группы, CSV, «Дальнейшее действие») ----------
@@ -1812,10 +1870,26 @@ class ToolTip:
 # ============================================================
 #  ЖУРНАЛ ОПЕРАЦИЙ
 # ============================================================
+def _journal_file_items(items):
+    """Записи journal['files'] в каноническом виде: from/to (+content_changed).
+
+    content_changed = True ставится, когда содержимое файла изменилось
+    (ресайз / конвертация формата) — откат предупреждает, что вернёт файл
+    уже с изменённым содержимым. Ключ пишется только когда True, поэтому
+    старые журналы без него читаются как раньше.
+    """
+    out = []
+    for it in items or []:
+        e = {'from': norm(it['from']), 'to': norm(it['to'])}
+        if it.get('content_changed'):
+            e['content_changed'] = True
+        out.append(e)
+    return out
+
+
 def save_journal(data):
     data2 = dict(data)
-    data2['files'] = [{'from': norm(it['from']), 'to': norm(it['to'])}
-                      for it in data.get('files', [])]
+    data2['files'] = _journal_file_items(data.get('files', []))
     data2['folders'] = [{'from': norm(it['from']), 'to': norm(it['to'])}
                         for it in data.get('folders', [])]
     data2['deleted'] = [{'path': norm(it['path'])}
@@ -1832,8 +1906,7 @@ def load_journal():
     try:
         with open(JOURNAL_FILE, 'r', encoding='utf-8') as f:
             j = json.load(f)
-        j['files'] = [{'from': norm(it['from']), 'to': norm(it['to'])}
-                      for it in j.get('files', [])]
+        j['files'] = _journal_file_items(j.get('files', []))
         j['folders'] = [{'from': norm(it['from']), 'to': norm(it['to'])}
                         for it in j.get('folders', [])]
         j['deleted'] = [{'path': norm(it['path'])}
@@ -2279,6 +2352,11 @@ ArtFlow Manager — краткое руководство
     для PNG/WebP/TIFF альфа сохраняется, если она была в исходнике.
     Ресайз + конвертация: сначала изменение размера «в памяти», затем
     сохранение в нужный формат (один проход, без временных файлов).
+    Если конвертация не удалась (ошибка Pillow) — файл копируется
+    (перемещается) как есть и с ИСХОДНЫМ расширением: имя не получает
+    .jpg, если внутри остался PNG.
+    При действии «Переместить» + ресайз/конвертация исходный файл
+    уходит в Корзину Windows (send2trash), а не удаляется молча.
     Работает вместе с раскладкой по папкам артикулов, суффиксами/
     префиксами имени и структурой подпапок.
     Взаимоисключающе с «Обнулить имя до артикула» и «Дублировать файл
@@ -2408,9 +2486,15 @@ ArtFlow Manager — краткое руководство
       символов) — ограничение снимается;
     • удаление в Корзину: send2trash → короткое 8.3-имя →
       перенос в %TEMP%\artflow_trash и удаление оттуда;
+      при переносе через %TEMP% в restore_map.json (рядом с
+      программой) пишется, куда вернуть файл: временное имя
+      «af_<время>_<pid>.<расширение>» → исходный путь;
     • скан обходит деревья глубже 260 символов;
     • такие файлы попадают в отдельную группу отчёта
       «Длинные пути» (жёлтая), а НЕ в «Ошибки».
+    • если файл удалён через %TEMP%, «Восстановить» из Корзины
+      вернёт его в %TEMP%\artflow_trash — оттуда файл переносят
+      на прежнее место по карте restore_map.json.
 
   Что делать, если файл всё же не обработан:
     1) сократите путь — перенесите корень обработки ближе к корню
@@ -2511,6 +2595,11 @@ ArtFlow Manager — краткое руководство
     • Перемещение   → возвращает объекты на место.
     • Удаление      → НЕ ОТКАТЫВАЕТСЯ, восстановите
                        вручную из Корзины Windows.
+  Файлы с ИЗМЕНЁННЫМ содержимым (ресайз / конвертация формата,
+  «Переместить» + ресайз/конвертация) возвращаются с уже
+  изменённым содержимым — исходное содержимое не восстановить.
+  В журнале такие файлы помечаются флагом content_changed,
+  и откат предупреждает об этом в диалоге.
   После успешного отката журнал очищается.
 
 ═══════════════════════════════════════════════════════════
@@ -6880,19 +6969,24 @@ class App:
 
         При resize=True:
           * .png/.jpg/.jpeg — размер меняется через Pillow (resize_image_file),
-            пропорции сохраняются, обрезки нет; при «move» исходник удаляется;
+            пропорции сохраняются, обрезки нет;
           * .psd — НЕ изменяется, копируется как есть (учитывается в статистике);
           * прочие расширения — как есть;
           * ошибка Pillow — предупреждение с именем файла, файл копируется как есть.
         При convert_fmt: файл пересохраняется в этот формат (convert_image_file);
         если одновременно resize=True — размер меняется «в памяти» ДО конвертации.
+        При «move» исходник здесь НЕ удаляется: его после успешного ресайза/
+        конвертации отправляет в Корзину _process_file_item (safe_send2trash).
+        Ошибка конвертации — файл копируется как есть с ИСХОДНЫМ расширением,
+        в результат кладётся 'fallback_target' (реальный путь созданного файла).
         Возвращает словарь результата ресайза/конвертации (или None, если не было).
         """
         ext_l = (ext or '').lower()
 
-        def plain():
-            if action == 'move': shutil.move(long_path(src_file), long_path(target_file))
-            else: shutil.copy(long_path(src_file), long_path(target_file))
+        def plain(dst=None):
+            target = dst or target_file
+            if action == 'move': shutil.move(long_path(src_file), long_path(target))
+            else: shutil.copy(long_path(src_file), long_path(target))
 
         # --- Конвертация формата (Pillow) ---
         if convert_fmt:
@@ -6900,20 +6994,24 @@ class App:
                 src_file, target_file, convert_fmt, convert_quality,
                 resize_w if resize else 0, resize_h if resize else 0, resize_dpi)
             if res.get('ok'):
-                if action == 'move':
-                    try: os.remove(long_path(src_file))
-                    except OSError: pass
                 if inc:
                     inc('convert_ok')
                     if resize and res.get('padded'): inc('resize_padded')
+                # Исходник при «Переместить» удаляет вызывающий
+                # (_process_file_item) через safe_send2trash — в Корзину,
+                # а не os.remove мимо неё.
                 return res
             # Ошибка Pillow — предупреждение, файл не теряем: копируем как есть.
+            # Расширение при этом НЕ подменяем на целевое: иначе в .jpg лежал бы PNG.
             if inc: inc('convert_failed')
             if q:
                 q.put(("edit", f"[!] Не удалось конвертировать {fname} в "
                                f"{normalize_convert_format(convert_fmt).upper()}: "
                                f"{res.get('error')} — файл скопирован как есть"))
-            plain()
+            fallback_target = os.path.splitext(target_file)[0] + ext
+            plain(fallback_target)
+            res = dict(res or {})
+            res['fallback_target'] = fallback_target
             return res
 
         if not resize:
@@ -6926,9 +7024,7 @@ class App:
         if ext_l in RESIZE_EXTS:
             res = resize_image_file(src_file, target_file, resize_w, resize_h, resize_dpi)
             if res.get('ok'):
-                if action == 'move':
-                    try: os.remove(long_path(src_file))
-                    except OSError: pass
+                # Исходник при «Переместить» — через Корзину (см. _process_file_item).
                 if inc:
                     inc('resize_png' if res.get('kind') == 'png' else 'resize_jpg')
                     if res.get('padded'): inc('resize_padded')
@@ -7026,14 +7122,55 @@ class App:
             else:
                 entries.append(ent)
 
+        def content_changed(res):
+            """True, если содержимое файла изменено (ресайз / конвертация).
+
+            Случай «PSD не изменяется (skipped)» и ошибка Pillow (ok=False,
+            файл скопирован как есть) содержимое НЕ меняют.
+            """
+            if not res or not res.get('ok') or res.get('skipped'):
+                return False
+            return bool(convert_ext or resize)
+
+        def convert_ok(res):
+            """True, если конвертация формата действительно выполнена."""
+            return bool(convert_ext and res and res.get('ok'))
+
+        def jfile(target_path, changed=False):
+            """Запись в journal['files'] (+ content_changed — для отката)."""
+            entry = {'from': src_file, 'to': target_path}
+            if changed:
+                entry['content_changed'] = True
+            if lock:
+                with lock: journal['files'].append(entry)
+            else:
+                journal['files'].append(entry)
+
+        def trash_src(path):
+            """Удалить в Корзину; TEMP-ступень — сообщить в лог исходный путь."""
+            res = safe_send2trash(path)
+            if isinstance(res, dict) and res.get('via') == 'temp':
+                q.put(("edit", f"[i] Удалено через %TEMP%\\artflow_trash: {path} — "
+                               f"исходный путь записан в restore_map.json "
+                               f"(«Восстановить» из Корзины вернёт файл во временный путь)"))
+            return res
+
         def finish_convert(res):
-            """Хвост лога + «Удалить исходный после конвертации».
+            """Хвост лога + «Удалить исходный после конвертации» / «Переместить».
 
             Возвращает строку-хвост для строки журнала: при конвертации —
             «· JPG 800×600 → 1024×1024» (или «· JPG»), иначе хвост ресайза.
             Исходник удаляется в Корзину, если галочка включена, конвертация
             удалась и действие не «Переместить» (там исходник исчезает сам).
+            При «Переместить» + ресайз/конвертация исходник уходит в Корзину
+            (safe_send2trash) — содержимое созданного файла отличается от него.
             """
+            if (action == 'move' and res and res.get('ok') and not res.get('skipped')
+                    and (convert_ext or resize) and safe_exists(src_file)):
+                try:
+                    trash_src(src_file)
+                except Exception as e:
+                    q.put(("edit", f"[!] Исходный файл не удалён в корзину: {fname} — {e}"))
             if not convert_ext:
                 return self._resize_note(res)
             if convert_delete_src and action != 'move' and res and res.get('ok'):
@@ -7041,7 +7178,7 @@ class App:
                     inc('errors')
                     q.put(("edit", f"[!] Исходный файл не удалён (нет send2trash): {fname}"))
                 else:
-                    safe_send2trash(src_file)
+                    trash_src(src_file)
                     inc('convert_src_deleted')
                     if lock:
                         with lock: journal['deleted'].append({'path': src_file})
@@ -7057,7 +7194,7 @@ class App:
                     q.put(("edit", f"[!] Удаление файла отменено (нет send2trash): {fname}"))
                     note(fname, "", None, "удаление в Корзину недоступно (нет send2trash)")
                     return
-                safe_send2trash(src_file)
+                trash_src(src_file)
                 inc('deleted')
                 if lock:
                     with lock: journal['deleted'].append({'path': src_file})
@@ -7115,10 +7252,7 @@ class App:
                         set_file_times_now(vpath)
                     made += 1
                     inc('variant_files')
-                    if lock:
-                        with lock: journal['files'].append({'from': src_file, 'to': vpath})
-                    else:
-                        journal['files'].append({'from': src_file, 'to': vpath})
+                    jfile(vpath, content_changed(res))
                     note(vname, vpath, file_size_or_none(vpath), label='дублировать')
                     q.put(("edit", f"[+] Дубликат: {fname} → {vname}{self._resize_note(res)}"))
                 if made:
@@ -7128,7 +7262,7 @@ class App:
                         inc('errors')
                         q.put(("edit", f"[!] Исходный файл не удалён (нет send2trash): {fname}"))
                     elif made:
-                        safe_send2trash(src_file)
+                        trash_src(src_file)
                         inc('variant_source_deleted')
                         if lock:
                             with lock: journal['deleted'].append({'path': src_file})
@@ -7188,18 +7322,20 @@ class App:
                                               inc, q,
                                               convert_fmt=(convert_fmt_n if convert_ext else None),
                                               convert_quality=convert_quality)
+                if res and res.get('fallback_target'):
+                    # Конвертация не удалась — файл лежит с ИСХОДНЫМ расширением,
+                    # поэтому имя/журнал/отчёт должны знать именно этот путь.
+                    target_file = res['fallback_target']
+                    new_name = os.path.basename(target_file)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
                 inc('files_ok')
                 if zero_name: inc('zero_renamed')
-                if lock:
-                    with lock: journal['files'].append({'from': src_file, 'to': target_file})
-                else:
-                    journal['files'].append({'from': src_file, 'to': target_file})
+                jfile(target_file, content_changed(res))
                 note(new_name, target_file, file_size_or_none(target_file),
                      label=('обнулить' if zero_name else
-                            ('конвертировать' if convert_ext else None)))
+                            ('конвертировать' if convert_ok(res) else None)))
                 q.put(("edit", f"[+] Файл: {fname} → {new_name}{finish_convert(res)}"))
             else:
                 if to_duplicates:
@@ -7235,6 +7371,11 @@ class App:
                                               inc, q,
                                               convert_fmt=(convert_fmt_n if convert_ext else None),
                                               convert_quality=convert_quality)
+                if res and res.get('fallback_target'):
+                    # Конвертация не удалась — файл лежит с ИСХОДНЫМ расширением,
+                    # поэтому имя/журнал/отчёт должны знать именно этот путь.
+                    target_file = res['fallback_target']
+                    new_name = os.path.basename(target_file)
                 if upd_date:
                     # «Создан» и «Изменён» — оба текущие (см. set_file_times_now).
                     set_file_times_now(target_file)
@@ -7245,13 +7386,10 @@ class App:
                     # Имя уже материнское — файл перенесён как есть (не переименовывался).
                     if new_name == fname: inc('zero_same')
                     else: inc('zero_renamed')
-                if lock:
-                    with lock: journal['files'].append({'from': src_file, 'to': target_file})
-                else:
-                    journal['files'].append({'from': src_file, 'to': target_file})
+                jfile(target_file, content_changed(res))
                 note(new_name, target_file, file_size_or_none(target_file),
                      label=('обнулить' if zero_name else
-                            ('конвертировать' if convert_ext else None)))
+                            ('конвертировать' if convert_ok(res) else None)))
                 q.put(("edit", f"[+] Файл: {fname} → {target_file}{finish_convert(res)}"))
         except Exception as e:
             if is_long_path_error(e):
@@ -7275,6 +7413,9 @@ class App:
         n_files = len(j.get('files', []))
         n_folders = len(j.get('folders', []))
         n_deleted = len(j.get('deleted', []))
+        # Файлы, у которых содержимое изменено (ресайз / конвертация формата):
+        # журнал помнит это флагом content_changed (старые журналы — без него).
+        n_changed = sum(1 for it in j.get('files', []) if it.get('content_changed'))
         action = j.get('action', '?')
         if n_files + n_folders == 0 and n_deleted == 0:
             messagebox.showinfo("Пусто", "Журнал пуст."); return
@@ -7283,6 +7424,12 @@ class App:
                f"  • Файлов: {n_files}\n  • Папок: {n_folders}\n")
         if n_deleted > 0:
             txt += f"  • Удалённых: {n_deleted} (откат НЕВОЗМОЖЕН — восстановите из Корзины)\n"
+        if n_changed > 0:
+            txt += (f"  • С изменённым содержимым (ресайз/конвертация): {n_changed}\n"
+                    "\n⚠ ВНИМАНИЕ: у этих файлов содержимое уже изменено.\n"
+                    "   Откат вернёт файлы с ИЗМЕНЁННЫМ содержимым —\n"
+                    "   исходное содержимое не восстановить (размер/формат\n"
+                    "   останутся новыми).\n")
         if not HAS_SEND2TRASH:
             txt += ("\n⚠ send2trash не найден: созданные операцией копии удалены НЕ будут —\n"
                     "   их нужно будет убрать вручную.\n")

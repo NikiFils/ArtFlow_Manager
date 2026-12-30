@@ -1,6 +1,6 @@
 name: Python CI
 
-# Проверка синтаксиса: py_compile для обоих исполняемых файлов проекта.
+# Проверка синтаксиса (py_compile) + юнит-тесты (unittest, tests/test_artflow.py).
 # Запускается на push и pull request в ветку main.
 
 on:
@@ -10,8 +10,8 @@ on:
     branches: [main]
 
 jobs:
-  syntax-check:
-    name: py_compile (Python ${{ matrix.python-version }})
+  tests:
+    name: py_compile + unittest (Python ${{ matrix.python-version }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -32,3 +32,6 @@ jobs:
 
       - name: Check syntax (py_compile)
         run: python -m py_compile ArtFlow_Manager.py ArtFlow_launcher.pyw
+
+      - name: Run unit tests (unittest)
+        run: python -m unittest discover -s tests -v
